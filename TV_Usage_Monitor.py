@@ -17,6 +17,8 @@ Build:  pip install pyinstaller
 Data is stored in %APPDATA%\\TVUsageMonitor (config.json, usage.db, timers.json).
 """
 import csv
+import hashlib
+import hmac
 import json
 import os
 import platform
@@ -49,6 +51,7 @@ DEFAULT_CFG = {"tvs": [], "check": "ping", "tcp_port": 8001, "interval": 10, "fa
                "require_timer": False, "force_sleep": False, "grace": 60}
 EVENT_LABELS = {
     "timer_set": "Timer started",
+    "timer_extended": "Timer extended",
     "timer_cleared": "Timer cleared by staff",
     "timer_dropped": "TV went off during a timer",
     "time_up": "Timer ended",
@@ -230,7 +233,16 @@ class App:
         root.minsize(950, 520)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.setup_style()
+        self.mode = "staff"
+        self.last_activity = time.time()
+        self.tile_sig = None
+        self.owner_frame = ttk.Frame(root)
         self.build_ui()
+        self.build_staff()
+        self.staff_frame.pack(fill="both", expand=True)
+        for ev in ("<Motion>", "<Key>", "<Button>"):
+            root.bind_all(ev, self.mark_active, add="+")
+        root.bind("<Escape>", lambda e: root.attributes("-fullscreen", False))
         for tv in self.cfg["tvs"]:
             self.start_watcher(tv["name"], tv["ip"])
         self.tick()
@@ -340,7 +352,7 @@ class App:
         return var
 
     def build_ui(self):
-        bar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
+        bar = ttk.Frame(self.owner_frame, padding=(10, 10, 10, 4))
         bar.pack(fill="x")
 
         def group(buttons):
@@ -353,14 +365,15 @@ class App:
                ("Sleep now", self.sleep_now)])
         group([("Pricing", self.pricing), ("Settings", self.settings), ("Sleep setup", self.sleep_setup)])
         ttk.Button(bar, text="Export CSV", command=self.export_csv).pack(side="left")
+        ttk.Button(bar, text="Lock", command=self.show_staff).pack(side="right")
 
-        cards = ttk.Frame(self.root, padding=(5, 6))
+        cards = ttk.Frame(self.owner_frame, padding=(5, 6))
         cards.pack(fill="x", padx=5)
         self.hours_var = self.card(cards, "Today's hours (all TVs)")
         self.rev_var = self.card(cards, "Today's revenue")
         self.on_var = self.card(cards, "TVs ON now")
 
-        self.tabs = ttk.Notebook(self.root)
+        self.tabs = ttk.Notebook(self.owner_frame)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=(6, 8))
 
         live = ttk.Frame(self.tabs)
@@ -411,7 +424,7 @@ class App:
         self.events = self.make_tree(ev, ("Time", "TV", "Event", "Details"), (170, 130, 240, 400))
 
         self.status_var = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w",
+        ttk.Label(self.owner_frame, textvariable=self.status_var, relief="sunken", anchor="w",
                   padding=(8, 3)).pack(fill="x", side="bottom")
 
     def make_tree(self, parent, cols, widths):
@@ -471,6 +484,9 @@ class App:
         self.enforce()
         self.refresh_live()
         self.refresh_summary()
+        self.update_tiles()
+        if self.mode == "owner" and time.time() - self.last_activity > 300:  # auto-lock after 5 min
+            self.show_staff()
 
     def refresh_summary(self):
         today = datetime.now().date()
@@ -702,20 +718,50 @@ class App:
             return
         mins = self.timer_dialog(name)
         if mins:
-            self.timers[name] = datetime.now() + timedelta(minutes=mins)
-            self.alerted.discard(name)
-            self.violation.pop(name, None)
-            self.save_timers()
-            self.log_event(name, "timer_set", f"{mins} min")
+            self.start_timer(name, mins)
 
-    def clear_timer(self):
-        name = self.selected()
-        if name and name in self.timers:
+    def start_timer(self, name, mins):
+        w = self.watchers.get(name)
+        if not (w and w.on):
+            messagebox.showinfo("Timer", f"{name} is OFF.\nTurn the TV on first.", parent=self.root)
+            return
+        self.timers[name] = datetime.now() + timedelta(minutes=mins)
+        self.alerted.discard(name)
+        self.violation.pop(name, None)
+        self.save_timers()
+        self.log_event(name, "timer_set", f"{mins} min")
+
+    def extend_timer(self, name, mins):
+        now = datetime.now()
+        end = self.timers.get(name)
+        self.timers[name] = (end if end and end > now else now) + timedelta(minutes=mins)
+        self.alerted.discard(name)
+        self.violation.pop(name, None)
+        self.save_timers()
+        self.log_event(name, "timer_extended", f"+{mins} min")
+
+    def do_clear(self, name):
+        if name in self.timers:
             left = (self.timers.pop(name) - datetime.now()).total_seconds()
             self.alerted.discard(name)
             self.save_timers()
             self.log_event(name, "timer_cleared",
                            f"{hm(left)} were left" if left > 0 else "after the time had ended")
+
+    def clear_timer(self):
+        name = self.selected()
+        if name:
+            self.do_clear(name)
+
+    def stop_timer(self, name):
+        if messagebox.askyesno("Stop timer", f"Stop the timer for {name}?\nThis ends the paid time now.",
+                               parent=self.root):
+            self.do_clear(name)
+
+    def start_custom(self, name):
+        mins = self.timer_dialog(name)
+        if mins:
+            self.start_timer(name, mins)
 
     # ---- dialogs / actions ----
     def tv_dialog(self, title, name="", ip="", rate=None, editing=False):
@@ -1062,8 +1108,10 @@ class App:
             self.save_cfg()
             d.destroy()
 
+        ttk.Button(f, text="Change owner PIN...", command=self.change_pin).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=(6, 2))
         b = ttk.Frame(f)
-        b.grid(row=9, column=0, columnspan=2, pady=(8, 0))
+        b.grid(row=10, column=0, columnspan=2, pady=(8, 0))
         ttk.Button(b, text="Save", command=ok).pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left", padx=4)
         d.bind("<Return>", ok)
@@ -1084,11 +1132,236 @@ class App:
                             round(hrs * self.rate_for(tv), 2)])
         messagebox.showinfo("Export", f"Saved to {path}")
 
+    # ---- owner PIN ----
+    def mark_active(self, _e=None):
+        self.last_activity = time.time()
+
+    @staticmethod
+    def _hash_pin(pin, salt):
+        return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, 100000).hex()
+
+    def set_pin(self, pin):
+        salt = os.urandom(16)
+        self.cfg["pin"] = {"salt": salt.hex(), "hash": self._hash_pin(pin, salt)}
+        self.save_cfg()
+
+    def pin_ok(self, pin):
+        p = self.cfg.get("pin")
+        if not p:
+            return True
+        return hmac.compare_digest(self._hash_pin(pin, bytes.fromhex(p["salt"])), p["hash"])
+
+    def ask_pin(self, title, prompt, confirm=False):
+        d = tk.Toplevel(self.root)
+        d.title(title)
+        d.transient(self.root)
+        d.grab_set()
+        d.resizable(False, False)
+        p1, p2, res = tk.StringVar(), tk.StringVar(), {}
+        f = ttk.Frame(d, padding=20)
+        f.pack()
+        ttk.Label(f, text=prompt, wraplength=300, justify="left").grid(
+            row=0, column=0, columnspan=2, pady=(0, 12), sticky="w")
+        ttk.Label(f, text="PIN").grid(row=1, column=0, sticky="w", pady=4)
+        e1 = ttk.Entry(f, textvariable=p1, show="*", width=16)
+        e1.grid(row=1, column=1, pady=4)
+        if confirm:
+            ttk.Label(f, text="Repeat PIN").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+            ttk.Entry(f, textvariable=p2, show="*", width=16).grid(row=2, column=1, pady=4)
+        msg = ttk.Label(f, foreground="#c00000")
+        msg.grid(row=3, column=0, columnspan=2)
+
+        def ok(_=None):
+            pin = p1.get().strip()
+            if confirm:
+                if len(pin) < 4 or not pin.isdigit():
+                    msg.config(text="Use at least 4 digits")
+                    return
+                if pin != p2.get().strip():
+                    msg.config(text="The two PINs do not match")
+                    return
+            elif not pin:
+                return
+            res["pin"] = pin
+            d.destroy()
+
+        b = ttk.Frame(f)
+        b.grid(row=4, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(b, text="OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left", padx=4)
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", lambda _e: d.destroy())
+        e1.focus_set()
+        self.root.wait_window(d)
+        return res.get("pin")
+
+    def change_pin(self):
+        pin = self.ask_pin("New PIN", "Choose a new owner PIN (4 or more digits).", confirm=True)
+        if pin:
+            self.set_pin(pin)
+            messagebox.showinfo("Owner PIN", "The PIN was changed.")
+
+    def enter_owner(self):
+        if not self.cfg.get("pin"):
+            pin = self.ask_pin("Create owner PIN", "Choose an owner PIN (4 or more digits). Staff cannot "
+                               "open the owner area or close the app without it.", confirm=True)
+            if not pin:
+                return
+            self.set_pin(pin)
+        else:
+            for _ in range(3):
+                pin = self.ask_pin("Owner PIN", "Enter the owner PIN:")
+                if pin is None:
+                    return
+                if self.pin_ok(pin):
+                    break
+                messagebox.showerror("Owner PIN", "Wrong PIN.")
+            else:
+                return
+        self.show_owner()
+
+    def show_owner(self):
+        self.staff_frame.pack_forget()
+        self.root.attributes("-fullscreen", False)
+        self.owner_frame.pack(fill="both", expand=True)
+        self.mode = "owner"
+        self.last_activity = time.time()
+
+    def show_staff(self):
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel):
+                w.destroy()
+        self.owner_frame.pack_forget()
+        self.staff_frame.pack(fill="both", expand=True)
+        self.mode = "staff"
+
+    def toggle_fullscreen(self):
+        self.root.attributes("-fullscreen", not bool(self.root.attributes("-fullscreen")))
+
+    # ---- staff screen (big tiles) ----
+    def build_staff(self):
+        bg = "#f3f4f6"
+        self.staff_frame = tk.Frame(self.root, bg=bg)
+        head = tk.Frame(self.staff_frame, bg="#1f2937")
+        head.pack(fill="x")
+        tk.Label(head, text="TV Control", bg="#1f2937", fg="white",
+                 font=(FONT, 20, "bold")).pack(side="left", padx=16, pady=10)
+        ttk.Button(head, text="Owner", command=self.enter_owner).pack(side="right", padx=12)
+        ttk.Button(head, text="Full screen", command=self.toggle_fullscreen).pack(side="right")
+        self.clock_var = tk.StringVar()
+        tk.Label(head, textvariable=self.clock_var, bg="#1f2937", fg="#cbd5e1",
+                 font=(FONT, 14)).pack(side="right", padx=16)
+        self.tiles_frame = tk.Frame(self.staff_frame, bg=bg)
+        self.tiles_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        self.tiles = {}
+
+    def rebuild_tiles(self):
+        for w in self.tiles_frame.winfo_children():
+            w.destroy()
+        for i in range(10):  # reset the grid left over from the previous layout
+            self.tiles_frame.columnconfigure(i, weight=0, uniform="")
+            self.tiles_frame.rowconfigure(i, weight=0, uniform="")
+        self.tiles = {}
+        tvs = self.cfg["tvs"]
+        n = len(tvs)
+        if n == 0:
+            tk.Label(self.tiles_frame, bg="#f3f4f6", fg="#6b7280", font=(FONT, 16), justify="center",
+                     text="No TVs yet.\nAsk the owner to add the TVs.").pack(expand=True)
+            return
+        cols = 1 if n == 1 else 2 if n <= 4 else 3 if n <= 9 else 4
+        for c in range(cols):
+            self.tiles_frame.columnconfigure(c, weight=1, uniform="tile")
+        for r in range((n + cols - 1) // cols):
+            self.tiles_frame.rowconfigure(r, weight=1, uniform="tile")
+        for i, tv in enumerate(tvs):
+            name = tv["name"]
+            fr = tk.Frame(self.tiles_frame, highlightthickness=3, padx=14, pady=10)
+            fr.grid(row=i // cols, column=i % cols, sticky="nsew", padx=8, pady=8)
+            name_l = tk.Label(fr, text=name, font=(FONT, 20, "bold"))
+            name_l.pack(anchor="w")
+            state_l = tk.Label(fr, font=(FONT, 12, "bold"))
+            state_l.pack(anchor="w")
+            time_l = tk.Label(fr, font=(FONT, 36, "bold"))
+            time_l.pack(expand=True)
+            info_l = tk.Label(fr, font=(FONT, 10))
+            info_l.pack()
+            start_f = tk.Frame(fr)
+            for m in (30, 60, 90):
+                tk.Button(start_f, text=f"{m} min\n{self.money(m * 60, name)}", font=(FONT, 11, "bold"),
+                          width=9, height=2,
+                          command=lambda n=name, m=m: self.start_timer(n, m)).pack(side="left", padx=3)
+            tk.Button(start_f, text="Other\ntime", font=(FONT, 11, "bold"), width=9, height=2,
+                      command=lambda n=name: self.start_custom(n)).pack(side="left", padx=3)
+            run_f = tk.Frame(fr)
+            for m in (15, 30):
+                tk.Button(run_f, text=f"+{m} min", font=(FONT, 11, "bold"), width=9, height=2,
+                          command=lambda n=name, m=m: self.extend_timer(n, m)).pack(side="left", padx=3)
+            tk.Button(run_f, text="Stop", font=(FONT, 11, "bold"), width=9, height=2, fg="#b91c1c",
+                      command=lambda n=name: self.stop_timer(n)).pack(side="left", padx=3)
+            self.tiles[name] = {"frame": fr, "labels": (name_l, state_l, time_l, info_l),
+                                "start": start_f, "run": run_f, "mode": None}
+
+    def update_tiles(self):
+        sig = tuple((t["name"], self.rate_for(t["name"])) for t in self.cfg["tvs"]) + (self.cfg["currency"],)
+        if sig != self.tile_sig:
+            self.tile_sig = sig
+            self.rebuild_tiles()
+        now = datetime.now()
+        self.clock_var.set(f"{now:%A %d %b   %H:%M:%S}")
+        flash = now.second % 2 == 0
+        for tv in self.cfg["tvs"]:
+            name = tv["name"]
+            t = self.tiles.get(name)
+            if not t:
+                continue
+            w = self.watchers.get(name)
+            on = bool(w and w.on)
+            size = 36
+            if name in self.timers:
+                left = (self.timers[name] - now).total_seconds()
+                if left > 0:
+                    state, big, color, mode = "Time running", hms(left), "#bbf7d0", "run"
+                else:
+                    state, big, mode = "TIME IS UP", f"+{hms(-left)}", "run"
+                    color = "#fecaca" if flash else "#f87171"
+            elif on:
+                state, big, size, mode = ("ON - no timer!" if self.cfg["require_timer"] else "ON",
+                                          "Start a timer", 22, "start")
+                color = "#fde68a" if self.cfg["require_timer"] else "#dcfce7"
+            else:
+                state, big, color, mode = "Free (TV is off)", "-", "#e5e7eb", "none"
+            name_l, state_l, time_l, info_l = t["labels"]
+            fg = "#6b7280" if mode == "none" else "#111827"
+            for lbl in t["labels"]:
+                lbl.configure(bg=color, fg=fg)
+            t["frame"].configure(bg=color, highlightbackground=color)
+            t["start"].configure(bg=color)
+            t["run"].configure(bg=color)
+            state_l.configure(text=state)
+            time_l.configure(text=big, font=(FONT, size, "bold"))
+            info_l.configure(text=f"{self.rate_for(name):g} {self.cfg['currency']} per hour")
+            if t["mode"] != mode:
+                t["start"].pack_forget()
+                t["run"].pack_forget()
+                if mode == "start":
+                    t["start"].pack(pady=(6, 0))
+                elif mode == "run":
+                    t["run"].pack(pady=(6, 0))
+                t["mode"] = mode
+
     def on_close(self):
-        if messagebox.askyesno("Exit", "Monitoring stops while the app is closed.\nExit now?"):
-            for name in list(self.watchers):
-                self.stop_watcher(name, keep_timer=True)
-            self.root.destroy()
+        if self.cfg.get("pin") and self.mode == "staff":
+            pin = self.ask_pin("Close the app", "Enter the owner PIN to close the app:")
+            if pin is None:
+                return
+            if not self.pin_ok(pin):
+                messagebox.showerror("Owner PIN", "Wrong PIN.")
+                return
+        elif not messagebox.askyesno("Exit", "Monitoring stops while the app is closed.\nExit now?"):
+            return
+        for name in list(self.watchers):
+            self.stop_watcher(name, keep_timer=True)
+        self.root.destroy()
 
 
 if __name__ == "__main__":
