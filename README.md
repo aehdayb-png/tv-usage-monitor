@@ -6,6 +6,8 @@ Windows desktop app for a PlayStation gaming shop. It watches each TV on the net
 - Session timers with a time-up alert
 - Hours and estimated revenue per day
 - Full session log with CSV export
+- Last-online time and a price per hour for each TV
+- Warnings when a TV is on without a timer, an events log, and optional forced sleep for Android TVs (Sleep setup button)
 
 ## Download
 
@@ -17,7 +19,13 @@ Every push to `main` builds `TVUsageMonitor.exe` and publishes it on the **Relea
 python TV_Usage_Monitor.py
 ```
 
-Python 3.8+ with Tkinter (included in the standard Windows installer). No extra packages.
+Python 3.8+ with Tkinter (included in the standard Windows installer).
+
+```
+pip install -r requirements.txt
+```
+
+`adb-shell` is only needed for the optional auto-sleep feature (Android TVs).
 
 ## Data
 

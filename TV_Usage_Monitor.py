@@ -5,12 +5,16 @@ logs ON/OFF sessions, and shows:
   - live status, a running "On for" clock and "Last online" time per TV
   - session countdown timers with an alert when time is up
   - hours and estimated revenue per day, with a price per hour for each TV
+  - warnings when a TV is on without a timer, and an optional forced sleep
+    (Android TV over ADB) so a TV only stays awake while a timer is running
+  - an events log (timers started/cleared, unpaid time, sleep commands)
   - a full session log you can export to CSV
 
-Run:    python TV_Usage_Monitor.py        (Python 3.8+, no extra packages)
+Run:    pip install -r requirements.txt   (adb-shell, only needed for auto-sleep)
+        python TV_Usage_Monitor.py        (Python 3.8+)
 Build:  pip install pyinstaller
         pyinstaller --onefile --noconsole --name TVUsageMonitor TV_Usage_Monitor.py
-Data is stored in %APPDATA%\\TVUsageMonitor (config.json, usage.db).
+Data is stored in %APPDATA%\\TVUsageMonitor (config.json, usage.db, timers.json).
 """
 import csv
 import json
@@ -20,17 +24,39 @@ import socket
 import sqlite3
 import subprocess
 import threading
+import time
 from datetime import datetime, timedelta
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+try:  # optional: needed only for "put the TV to sleep" (Android TV over ADB)
+    from adb_shell.adb_device import AdbDeviceTcp
+    from adb_shell.auth.keygen import keygen
+    from adb_shell.auth.sign_pythonrsa import PythonRSASigner
+    ADB_OK = True
+except Exception:  # pragma: no cover
+    ADB_OK = False
+
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "TVUsageMonitor")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+TIMERS_FILE = os.path.join(APP_DIR, "timers.json")
+ADB_KEY = os.path.join(APP_DIR, "adbkey")
 DB_FILE = os.path.join(APP_DIR, "usage.db")
 FMT = "%Y-%m-%d %H:%M:%S"
 FONT = "Segoe UI"
 DEFAULT_CFG = {"tvs": [], "check": "ping", "tcp_port": 8001, "interval": 10, "fails": 3,
-               "rate": 10.0, "currency": "SAR"}
+               "rate": 10.0, "currency": "SAR",
+               "require_timer": False, "force_sleep": False, "grace": 60}
+EVENT_LABELS = {
+    "timer_set": "Timer started",
+    "timer_cleared": "Timer cleared by staff",
+    "timer_dropped": "TV went off during a timer",
+    "time_up": "Timer ended",
+    "no_timer": "TV on without a timer",
+    "overtime": "Timer ended, TV still on",
+    "sleep_sent": "TV sent to sleep",
+    "sleep_failed": "Sleep command failed",
+}
 
 
 # ------------------------------- helpers -----------------------------------
@@ -89,12 +115,48 @@ def is_up(ip, cfg):
         return False
 
 
+def load_signer():
+    if not os.path.exists(ADB_KEY):
+        keygen(ADB_KEY)
+    with open(ADB_KEY) as f:
+        priv = f.read()
+    with open(ADB_KEY + ".pub") as f:
+        pub = f.read()
+    return PythonRSASigner(pub, priv)
+
+
+def adb_send(ip, port, keycode=None):
+    """Connect to an Android TV over ADB and optionally press a key. Returns (ok, message)."""
+    if not ADB_OK:
+        return False, "ADB component missing (run: pip install adb-shell)"
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        dev = AdbDeviceTcp(ip, int(port), default_transport_timeout_s=9.0)
+        dev.connect(rsa_keys=[load_signer()], auth_timeout_s=30.0)
+        try:
+            if keycode is not None:
+                try:
+                    dev.shell(f"input keyevent {int(keycode)}", timeout_s=6.0)
+                except Exception as e:  # the TV often drops the link as it falls asleep
+                    return True, f"sent (no reply: {type(e).__name__})"
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+        return True, "OK"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 class Store:
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
         self.run("""CREATE TABLE IF NOT EXISTS sessions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, tv TEXT,
             start TEXT, end TEXT, last_seen TEXT)""")
+        self.run("""CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tv TEXT, kind TEXT, detail TEXT)""")
 
     def run(self, sql, args=(), fetch=False):
         with self.lock:
@@ -116,6 +178,7 @@ class Watcher(threading.Thread):
         self.app, self.name, self.ip = app, name, ip
         self.stop_evt = threading.Event()
         self.on, self.since = False, None
+        self.checked = False  # becomes True after the first check finished
 
     def run(self):
         fails, sid = 0, None
@@ -138,6 +201,7 @@ class Watcher(threading.Thread):
                     store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
                     sid = None
                     self.on, self.since = False, t
+            self.checked = True
             self.stop_evt.wait(max(1, int(cfg["interval"])))
         if sid is not None:  # stopped by user / app closing
             store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
@@ -152,16 +216,18 @@ class App:
         self.store = Store(DB_FILE)
         self.store.run("UPDATE sessions SET end=last_seen WHERE end IS NULL")  # close stale
         self.watchers = {}
-        self.timers = {}          # tv name -> datetime when its paid time ends
+        self.timers = self.load_timers()  # tv name -> datetime when its paid time ends
         self.alerted = set()      # timers that already showed their alert
+        self.violation = {}       # tv name -> info about "on without a timer"
+        self.sleeping = set()     # TVs with a sleep command in progress
         self.per_day_cache = {}
         self.last_online = {}     # tv name -> datetime it was last seen ON
         self.daily_cols = None
         self.tick_n = 0
 
         root.title("TV Usage Monitor")
-        root.geometry("1100x640")
-        root.minsize(900, 500)
+        root.geometry("1150x660")
+        root.minsize(950, 520)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.setup_style()
         self.build_ui()
@@ -169,7 +235,7 @@ class App:
             self.start_watcher(tv["name"], tv["ip"])
         self.tick()
 
-    # ---- config / pricing ----
+    # ---- config / timers / pricing ----
     def load_cfg(self):
         cfg = dict(DEFAULT_CFG)
         try:
@@ -183,6 +249,24 @@ class App:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(self.cfg, f, indent=2)
 
+    def load_timers(self):
+        try:
+            with open(TIMERS_FILE, encoding="utf-8") as f:
+                return {k: datetime.strptime(v, FMT) for k, v in json.load(f).items()}
+        except (OSError, ValueError):
+            return {}
+
+    def save_timers(self):
+        try:
+            with open(TIMERS_FILE, "w", encoding="utf-8") as f:
+                json.dump({k: v.strftime(FMT) for k, v in self.timers.items()}, f)
+        except OSError:
+            pass
+
+    def log_event(self, tv, kind, detail=""):
+        self.store.run("INSERT INTO events(ts,tv,kind,detail) VALUES(?,?,?,?)",
+                       (now_s(), tv, kind, detail))
+
     def rate_for(self, name):
         for tv in self.cfg["tvs"]:
             if tv["name"] == name and tv.get("rate") is not None:
@@ -195,16 +279,44 @@ class App:
     def money(self, seconds, name):
         return f"{self.amount(seconds, name):.2f} {self.cfg['currency']}"
 
+    def tv_by_name(self, name):
+        return next((t for t in self.cfg["tvs"] if t["name"] == name), None)
+
+    # ---- background helper ----
+    def run_async(self, fn, done):
+        """Run fn() in a thread; call done(result) on the Tk thread when finished."""
+        box = {}
+
+        def work():
+            try:
+                box["r"] = fn()
+            except Exception as e:
+                box["r"] = (False, f"{type(e).__name__}: {e}")
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+
+        def poll():
+            if t.is_alive():
+                self.root.after(150, poll)
+            else:
+                done(box["r"])
+
+        poll()
+
     # ---- watchers ----
     def start_watcher(self, name, ip):
         w = Watcher(self, name, ip)
         self.watchers[name] = w
         w.start()
 
-    def stop_watcher(self, name):
+    def stop_watcher(self, name, keep_timer=False):
         w = self.watchers.pop(name, None)
-        self.timers.pop(name, None)
-        self.alerted.discard(name)
+        self.violation.pop(name, None)
+        if not keep_timer:  # keep it when the app closes, so timers survive a restart
+            self.timers.pop(name, None)
+            self.alerted.discard(name)
+            self.save_timers()
         if w:
             w.stop_evt.set()
             w.join(timeout=8)
@@ -237,8 +349,9 @@ class App:
             ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8, pady=2)
 
         group([("+  Add TV", self.add_tv), ("Edit", self.edit_tv), ("Remove", self.remove_tv)])
-        group([("Set timer", self.set_timer), ("Clear timer", self.clear_timer)])
-        group([("Pricing", self.pricing), ("Settings", self.settings)])
+        group([("Set timer", self.set_timer), ("Clear timer", self.clear_timer),
+               ("Sleep now", self.sleep_now)])
+        group([("Pricing", self.pricing), ("Settings", self.settings), ("Sleep setup", self.sleep_setup)])
         ttk.Button(bar, text="Export CSV", command=self.export_csv).pack(side="left")
 
         cards = ttk.Frame(self.root, padding=(5, 6))
@@ -253,17 +366,20 @@ class App:
         live = ttk.Frame(self.tabs)
         self.tabs.add(live, text="  Live status  ")
         self.live = self.make_tree(live, ("TV", "Status", "On for", "Last online", "Today",
-                                          "Revenue today", "Price/hr", "Timer"),
-                                   (150, 80, 90, 230, 90, 120, 100, 160))
+                                          "Revenue today", "Price/hr", "Timer", "Auto-sleep"),
+                                   (130, 80, 90, 210, 90, 110, 100, 170, 90))
         self.live.tag_configure("on", foreground="#0a7d0a")
         self.live.tag_configure("off", foreground="#777777")
+        self.live.tag_configure("warn", foreground="#8a5200", background="#fff0d0")
         self.live.tag_configure("over", foreground="#b00000", background="#ffe0e0")
         self.live.bind("<Double-1>", self.on_double_click)
         self.live.bind("<Button-3>", self.popup_menu)
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Set timer...", command=self.set_timer)
         self.menu.add_command(label="Clear timer", command=self.clear_timer)
+        self.menu.add_command(label="Put TV to sleep now", command=self.sleep_now)
         self.menu.add_separator()
+        self.menu.add_command(label="Sleep setup...", command=self.sleep_setup)
         self.menu.add_command(label="Edit...", command=self.edit_tv)
         self.menu.add_command(label="Remove...", command=self.remove_tv)
         self.empty_lbl = ttk.Label(self.live, justify="center", foreground="#777777",
@@ -289,6 +405,10 @@ class App:
         self.tabs.add(sess, text="  Sessions log  ")
         self.sess = self.make_tree(sess, ("TV", "Day", "Start", "End", "Duration"),
                                    (150, 110, 170, 170, 110))
+
+        ev = ttk.Frame(self.tabs)
+        self.tabs.add(ev, text="  Events  ")
+        self.events = self.make_tree(ev, ("Time", "TV", "Event", "Details"), (170, 130, 240, 400))
 
         self.status_var = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w",
@@ -345,8 +465,10 @@ class App:
                     self.last_online[tv] = e
             self.refresh_daily()
             self.refresh_sessions(ivs)
+            self.refresh_events()
         self.tick_n += 1
         self.check_timers()
+        self.enforce()
         self.refresh_live()
         self.refresh_summary()
 
@@ -386,8 +508,12 @@ class App:
                     timer = f"{hms(left)} left"
                 else:
                     timer, tag = f"TIME UP  +{hms(-left)}", "over"
+            elif on and self.cfg["require_timer"]:
+                timer, tag = "NO TIMER", "warn"
+            sleep = "ready" if tv.get("sleep_key") is not None else "-"
             vals = (name, "● ON" if on else "○ OFF", on_for, last, hm(secs),
-                    self.money(secs, name), f"{self.rate_for(name):g} {self.cfg['currency']}", timer)
+                    self.money(secs, name), f"{self.rate_for(name):g} {self.cfg['currency']}",
+                    timer, sleep)
             if self.live.exists(name):
                 self.live.item(name, values=vals, tags=(tag,))
             else:
@@ -424,17 +550,68 @@ class App:
                                                 "running" if running else e.strftime(FMT),
                                                 hm((e - s).total_seconds())))
 
-    # ---- timers ----
+    def refresh_events(self):
+        rows = self.store.run("SELECT ts,tv,kind,detail FROM events ORDER BY id DESC LIMIT 300", fetch=True)
+        for iid in self.events.get_children():
+            self.events.delete(iid)
+        for ts, tv, kind, detail in rows:
+            self.events.insert("", "end", values=(ts, tv, EVENT_LABELS.get(kind, kind), detail))
+
+    # ---- timers and enforcement ----
     def check_timers(self):
         now = datetime.now()
         for name, end in list(self.timers.items()):
             w = self.watchers.get(name)
-            if not (w and w.on):  # TV turned off -> session over, drop its timer
+            if w is None:
+                self.timers.pop(name)
+                self.save_timers()
+            elif not w.checked:
+                continue  # wait for the first check after start-up
+            elif not w.on:  # TV turned off -> session over, drop its timer
+                left = (end - now).total_seconds()
+                if left > 60:
+                    self.log_event(name, "timer_dropped", f"TV went OFF with {hm(left)} left on the timer")
                 self.timers.pop(name)
                 self.alerted.discard(name)
+                self.save_timers()
             elif now >= end and name not in self.alerted:
                 self.alerted.add(name)
+                self.log_event(name, "time_up", "")
                 self.root.after(50, lambda n=name: self.alert(n))
+
+    def enforce(self):
+        """A TV should only be on while a timer runs; warn, log, and optionally sleep it."""
+        if not (self.cfg["require_timer"] or self.cfg["force_sleep"]):
+            self.violation.clear()
+            return
+        now = datetime.now()
+        grace = max(5, int(self.cfg["grace"]))
+        for tv in self.cfg["tvs"]:
+            name = tv["name"]
+            w = self.watchers.get(name)
+            if not (w and w.on and w.checked and w.since):
+                self.violation.pop(name, None)
+                continue
+            end = self.timers.get(name)
+            if end and now < end:
+                self.violation.pop(name, None)
+                continue
+            since = datetime.strptime(w.since, FMT)
+            if end:
+                since = max(since, end)
+            v = self.violation.setdefault(name, {"since": since, "logged": False, "last_try": None})
+            waited = (now - v["since"]).total_seconds()
+            if waited < grace:
+                continue
+            if not v["logged"]:
+                v["logged"] = True
+                self.log_event(name, "overtime" if end else "no_timer",
+                               f"{hm(waited)} without a running timer")
+            if (self.cfg["force_sleep"] and tv.get("sleep_key") is not None
+                    and name not in self.sleeping
+                    and (v["last_try"] is None or (now - v["last_try"]).total_seconds() >= grace)):
+                v["last_try"] = now
+                self.sleep_tv(tv, "no running timer")
 
     def alert(self, name):
         try:
@@ -443,6 +620,31 @@ class App:
         except ImportError:
             self.root.bell()
         messagebox.showwarning("Time is up", f"Time is up for {name}!", parent=self.root)
+
+    def sleep_tv(self, tv, reason):
+        name = tv["name"]
+        if name in self.sleeping:
+            return
+        self.sleeping.add(name)
+        ip, port, key = tv["ip"], tv.get("adb_port", 5555), tv["sleep_key"]
+
+        def done(res):
+            self.sleeping.discard(name)
+            self.log_event(name, "sleep_sent" if res[0] else "sleep_failed", f"{reason}: {res[1]}")
+
+        self.run_async(lambda: adb_send(ip, port, key), done)
+
+    def sleep_now(self):
+        name = self.selected()
+        if not name:
+            return
+        tv = self.tv_by_name(name)
+        if tv.get("sleep_key") is None:
+            messagebox.showinfo("Sleep now", f"Auto-sleep is not set up for {name}.\n"
+                                "Select it and click \"Sleep setup\" first.")
+            return
+        self.sleep_tv(tv, "sent by staff")
+        messagebox.showinfo("Sleep now", f"Sleep command sent to {name}.")
 
     def timer_dialog(self, name):
         d = tk.Toplevel(self.root)
@@ -502,12 +704,18 @@ class App:
         if mins:
             self.timers[name] = datetime.now() + timedelta(minutes=mins)
             self.alerted.discard(name)
+            self.violation.pop(name, None)
+            self.save_timers()
+            self.log_event(name, "timer_set", f"{mins} min")
 
     def clear_timer(self):
         name = self.selected()
-        if name:
-            self.timers.pop(name, None)
+        if name and name in self.timers:
+            left = (self.timers.pop(name) - datetime.now()).total_seconds()
             self.alerted.discard(name)
+            self.save_timers()
+            self.log_event(name, "timer_cleared",
+                           f"{hm(left)} were left" if left > 0 else "after the time had ended")
 
     # ---- dialogs / actions ----
     def tv_dialog(self, title, name="", ip="", rate=None, editing=False):
@@ -525,7 +733,7 @@ class App:
                                             (f"Price per hour ({self.cfg['currency']})", r))):
             ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=5, padx=(0, 12))
             ttk.Entry(f, textvariable=var, width=26).grid(row=row, column=1, pady=5)
-        ttk.Label(f, text=f"Leave the price empty to use the default ({self.cfg['rate']:g}).",
+        ttk.Label(f, text=f"Leave the price empty to use the default ({float(self.cfg['rate']):g}).",
                   foreground="#777777").grid(row=3, column=0, columnspan=2, sticky="w")
         ttk.Label(f, textvariable=msg, foreground="#555555").grid(row=4, column=0, columnspan=2, pady=6)
 
@@ -587,18 +795,25 @@ class App:
         old = self.selected()
         if not old:
             return
-        tv = next(t for t in self.cfg["tvs"] if t["name"] == old)
+        tv = self.tv_by_name(old)
         v = self.tv_dialog("Edit TV", tv["name"], tv["ip"], tv.get("rate"), editing=True)
         if v:
+            timer = self.timers.get(old)
             self.stop_watcher(old)
             if v[0] != old:  # keep history under the new name
                 self.store.run("UPDATE sessions SET tv=? WHERE tv=?", (v[0], old))
+                self.store.run("UPDATE events SET tv=? WHERE tv=?", (v[0], old))
                 self.live.delete(old)
+            if v[1] != tv["ip"]:
+                tv.pop("sleep_key", None)  # auto-sleep must be set up again for a new IP
             tv["name"], tv["ip"] = v[0], v[1]
             if v[2] is None:
                 tv.pop("rate", None)
             else:
                 tv["rate"] = v[2]
+            if timer:  # a running timer survives editing the TV
+                self.timers[v[0]] = timer
+                self.save_timers()
             self.save_cfg()
             self.start_watcher(v[0], v[1])
 
@@ -609,6 +824,130 @@ class App:
             self.stop_watcher(name)
             self.cfg["tvs"] = [t for t in self.cfg["tvs"] if t["name"] != name]
             self.save_cfg()
+
+    def sleep_setup(self):
+        name = self.selected()
+        if not name:
+            return
+        tv = self.tv_by_name(name)
+        if not ADB_OK:
+            messagebox.showerror("Sleep setup", "The ADB component is missing.\n"
+                                 "If you run from source, install it with:  pip install adb-shell")
+            return
+        d = tk.Toplevel(self.root)
+        d.title(f"Sleep setup - {name}")
+        d.transient(self.root)
+        d.grab_set()
+        d.resizable(False, False)
+        f = ttk.Frame(d, padding=18)
+        f.pack()
+        ttk.Label(f, justify="left", wraplength=470, text=(
+            "This lets the app put an Android TV to sleep.\n\n"
+            "On the TV (one time):\n"
+            "  1. Settings > About > tap \"Build number\" 7 times.\n"
+            "  2. Settings > Developer options > turn on USB debugging\n"
+            "     (or Network debugging).\n\n"
+            "Then press the buttons below in order. Keep the TV on and the\n"
+            "remote in your hand.")).grid(row=0, column=0, columnspan=3, sticky="w")
+        port = tk.StringVar(value=str(tv.get("adb_port", 5555)))
+        ttk.Label(f, text="ADB port").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(f, textvariable=port, width=8).grid(row=1, column=1, sticky="w", pady=(10, 0))
+        status = tk.StringVar(value="Currently: " + ("auto-sleep is set up." if tv.get("sleep_key") is not None
+                                                      else "not set up."))
+        ttk.Label(f, textvariable=status, wraplength=470, justify="left",
+                  foreground="#0b5394").grid(row=2, column=0, columnspan=3, sticky="w", pady=12)
+        chosen, info = {"key": None}, {}
+        ip = tv["ip"]
+
+        def get_port():
+            try:
+                return int(port.get())
+            except ValueError:
+                status.set("The port must be a number (usually 5555).")
+                return None
+
+        def do_connect():
+            p = get_port()
+            if p is None:
+                return
+            status.set("Connecting... if a popup appears on the TV, choose \"Always allow\" and press OK.")
+            self.run_async(lambda: adb_send(ip, p), lambda r: status.set(
+                "Connected. Now press \"2. Test sleep\"." if r[0] else
+                f"Could not connect: {r[1]}\nCheck the IP, that debugging is on, and accept the popup on the TV."))
+
+        def analyze():
+            p = int(port.get())
+            status.set("Checking how the sleeping TV looks on the network (about 10 seconds)...")
+
+            def work():
+                time.sleep(10)
+                ping_up = is_up(ip, dict(self.cfg, check="ping"))
+                tcp_up = is_up(ip, dict(self.cfg, check="tcp", tcp_port=p))
+                return True, (ping_up, tcp_up)
+
+            def after(r):
+                ping_up, tcp_up = r[1]
+                info["ping"], info["tcp"] = ping_up, tcp_up
+                if not ping_up:
+                    note = "While asleep the TV stops answering ping, so normal detection works."
+                elif not tcp_up:
+                    note = (f"While asleep the TV still answers ping but not port {p}. "
+                            f"Detection by TCP port {p} will show it as OFF (Save will offer to switch).")
+                else:
+                    note = ("While asleep this TV still answers ping and the ADB port, so the app cannot "
+                            "tell asleep from on. Auto-sleep still works, but hours may be over-counted.")
+                status.set(note + "\nWake the TV with the remote, then press Save.")
+                save_btn.state(["!disabled"])
+
+            self.run_async(work, after)
+
+        def do_test(key):
+            p = get_port()
+            if p is None:
+                return
+            status.set("Sending the command...")
+
+            def after(r):
+                if not r[0]:
+                    status.set(f"Failed: {r[1]}")
+                    return
+                if messagebox.askyesno("Test", "Did the TV go to sleep?", parent=d):
+                    chosen["key"] = key
+                    analyze()
+                else:
+                    status.set("Wake the TV with the remote and try the other test button.")
+
+            self.run_async(lambda: adb_send(ip, p, key), after)
+
+        def save():
+            tv["sleep_key"], tv["adb_port"] = chosen["key"], int(port.get())
+            if (info.get("ping") and info.get("tcp") is False
+                    and (self.cfg["check"] != "tcp" or int(self.cfg["tcp_port"]) != tv["adb_port"])):
+                if messagebox.askyesno("Detection", f"Use TCP port {tv['adb_port']} to detect ON/OFF?\n"
+                                       "(Applies to all TVs, so say No if other TVs are not Android.)",
+                                       parent=d):
+                    self.cfg.update(check="tcp", tcp_port=tv["adb_port"])
+            self.save_cfg()
+            d.destroy()
+
+        def remove():
+            tv.pop("sleep_key", None)
+            self.save_cfg()
+            d.destroy()
+
+        b = ttk.Frame(f)
+        b.grid(row=3, column=0, columnspan=3)
+        ttk.Button(b, text="1. Connect", command=do_connect).pack(side="left", padx=3)
+        ttk.Button(b, text="2. Test sleep", command=lambda: do_test(223)).pack(side="left", padx=3)
+        ttk.Button(b, text="Test power key", command=lambda: do_test(26)).pack(side="left", padx=3)
+        b2 = ttk.Frame(f)
+        b2.grid(row=4, column=0, columnspan=3, pady=(12, 0))
+        save_btn = ttk.Button(b2, text="Save", command=save)
+        save_btn.state(["disabled"])
+        save_btn.pack(side="left", padx=3)
+        ttk.Button(b2, text="Remove auto-sleep", command=remove).pack(side="left", padx=3)
+        ttk.Button(b2, text="Close", command=d.destroy).pack(side="left", padx=3)
+        d.bind("<Escape>", lambda _e: d.destroy())
 
     def pricing(self):
         d = tk.Toplevel(self.root)
@@ -684,7 +1023,10 @@ class App:
         v = {"check": tk.StringVar(value=self.cfg["check"]),
              "tcp_port": tk.StringVar(value=str(self.cfg["tcp_port"])),
              "interval": tk.StringVar(value=str(self.cfg["interval"])),
-             "fails": tk.StringVar(value=str(self.cfg["fails"]))}
+             "fails": tk.StringVar(value=str(self.cfg["fails"])),
+             "grace": tk.StringVar(value=str(self.cfg["grace"])),
+             "require_timer": tk.BooleanVar(value=self.cfg["require_timer"]),
+             "force_sleep": tk.BooleanVar(value=self.cfg["force_sleep"])}
         rows = (("Detection method", ttk.Combobox(f, textvariable=v["check"], values=("ping", "tcp"),
                                                   state="readonly", width=10)),
                 ("TCP port (tcp only)", ttk.Entry(f, textvariable=v["tcp_port"], width=12)),
@@ -692,24 +1034,36 @@ class App:
                 ("Failed checks before OFF", ttk.Entry(f, textvariable=v["fails"], width=12)))
         for r, (label, w) in enumerate(rows):
             ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=5, padx=(0, 12))
-            w.grid(row=r, column=1, pady=5)
+            w.grid(row=r, column=1, pady=5, sticky="w")
         ttk.Label(f, text="Tip: if a TV still answers ping in standby, use tcp\n"
                           "(Samsung 8001, LG 3000, Android TV 5555).",
-                  foreground="#777777").grid(row=4, column=0, columnspan=2, pady=8)
+                  foreground="#777777").grid(row=4, column=0, columnspan=2, pady=(2, 8), sticky="w")
+        ttk.Separator(f).grid(row=5, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Checkbutton(f, text="Warn and log when a TV is on without a running timer",
+                        variable=v["require_timer"]).grid(row=6, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Checkbutton(f, text="Put the TV to sleep when it has no running timer\n"
+                                "(only TVs with Sleep setup done)",
+                        variable=v["force_sleep"]).grid(row=7, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Label(f, text="Grace period (seconds)").grid(row=8, column=0, sticky="w", pady=5)
+        ttk.Entry(f, textvariable=v["grace"], width=12).grid(row=8, column=1, pady=5, sticky="w")
 
         def ok(_=None):
             try:
                 self.cfg.update(check=v["check"].get(), tcp_port=int(v["tcp_port"].get()),
                                 interval=max(1, int(v["interval"].get())),
-                                fails=max(1, int(v["fails"].get())))
+                                fails=max(1, int(v["fails"].get())),
+                                grace=max(5, int(v["grace"].get())),
+                                require_timer=bool(v["require_timer"].get()),
+                                force_sleep=bool(v["force_sleep"].get()))
             except ValueError:
-                messagebox.showerror("Settings", "Port, interval and failed checks must be numbers.")
+                messagebox.showerror("Settings", "Port, interval, failed checks and grace must be numbers.")
                 return
+            self.violation.clear()
             self.save_cfg()
             d.destroy()
 
         b = ttk.Frame(f)
-        b.grid(row=5, column=0, columnspan=2)
+        b.grid(row=9, column=0, columnspan=2, pady=(8, 0))
         ttk.Button(b, text="Save", command=ok).pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left", padx=4)
         d.bind("<Return>", ok)
@@ -733,7 +1087,7 @@ class App:
     def on_close(self):
         if messagebox.askyesno("Exit", "Monitoring stops while the app is closed.\nExit now?"):
             for name in list(self.watchers):
-                self.stop_watcher(name)
+                self.stop_watcher(name, keep_timer=True)
             self.root.destroy()
 
 
