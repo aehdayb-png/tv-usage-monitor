@@ -38,3 +38,13 @@ TV list and history are stored in `%APPDATA%\TVUsageMonitor` (`config.json`, `us
 ## Notes
 
 If a TV still answers ping while in standby, switch Settings to `tcp` (Samsung 8001, LG 3000, Android TV 5555).
+
+## Reliability and safety
+
+- Only one copy of the app can run at a time.
+- If the PC sleeps, the TV session is closed when the PC went to sleep, so those hours are not counted.
+- Data is backed up daily to `%APPDATA%\\TVUsageMonitor\\backups` (last 14 days). Errors are written to `app.log` in the same folder.
+- Wrong owner PINs lock the prompt (30 s, then 2 min, then 10 min) and are logged in the Events tab.
+- Stopping a timer with more than a minute left asks staff for a reason, which is logged.
+- Settings has a **Start the app when Windows starts** option. The exe must stay where it is for this to work.
+- Revenue figures are estimates (TV time x price per hour), not money collected.

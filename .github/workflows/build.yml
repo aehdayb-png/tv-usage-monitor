@@ -3,6 +3,10 @@ name: Build Windows exe
 on:
   push:
     branches: [main]
+    paths:
+      - 'TV_Usage_Monitor.py'
+      - 'requirements.txt'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
@@ -16,6 +20,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Stamp build number into the app
+        shell: bash
+        run: sed -i "s/^BUILD = \"dev\"/BUILD = \"${{ github.run_number }}\"/" TV_Usage_Monitor.py
       - name: Build exe
         run: |
           pip install -r requirements.txt pyinstaller

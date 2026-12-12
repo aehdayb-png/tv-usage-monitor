@@ -17,16 +17,22 @@ Build:  pip install pyinstaller
 Data is stored in %APPDATA%\\TVUsageMonitor (config.json, usage.db, timers.json).
 """
 import csv
+import glob
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import platform
+import re
+import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -46,6 +52,10 @@ ADB_KEY = os.path.join(APP_DIR, "adbkey")
 DB_FILE = os.path.join(APP_DIR, "usage.db")
 FMT = "%Y-%m-%d %H:%M:%S"
 FONT = "Segoe UI"
+BUILD = "dev"  # replaced with the build number by the build workflow
+SINGLE_PORT = 47653  # local port used to allow only one copy of the app
+LOG_FILE = os.path.join(APP_DIR, "app.log")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULT_CFG = {"tvs": [], "check": "ping", "tcp_port": 8001, "interval": 10, "fails": 3,
                "rate": 10.0, "currency": "SAR",
                "require_timer": False, "force_sleep": False, "grace": 60}
@@ -59,12 +69,79 @@ EVENT_LABELS = {
     "overtime": "Timer ended, TV still on",
     "sleep_sent": "TV sent to sleep",
     "sleep_failed": "Sleep command failed",
+    "sleep_ignored": "TV still on after sleep commands",
+    "pin_failed": "Wrong owner PIN entered",
 }
 
 
 # ------------------------------- helpers -----------------------------------
 def now_s():
     return datetime.now().strftime(FMT)
+
+
+def log_error(msg):
+    """Append a line to app.log (kept small) so problems are never invisible."""
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1_000_000:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{now_s()}  {msg}\n")
+    except OSError:
+        pass
+
+
+def session_gap(prev_ts, now_ts, interval):
+    """True when the checker was frozen (PC asleep) for much longer than one interval."""
+    return now_ts - prev_ts > max(90, interval * 6 + 10)
+
+
+def valid_host(text):
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return bool(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", text))
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    exe = sys.executable
+    if exe.lower().endswith("python.exe"):
+        exe = exe[:-10] + "pythonw.exe"
+    return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+
+def autostart_enabled():
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "TVUsageMonitor")
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, "TVUsageMonitor", 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, "TVUsageMonitor")
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError as e:
+        log_error(f"autostart: {e}")
+        return False
 
 
 def hm(sec):
@@ -102,6 +179,8 @@ def fmt_last(dt, now):
 
 
 def is_up(ip, cfg):
+    if not valid_host(ip):
+        return False
     if cfg["check"] == "tcp":
         try:
             with socket.create_connection((ip, int(cfg["tcp_port"])), timeout=2):
@@ -111,9 +190,12 @@ def is_up(ip, cfg):
     win = platform.system() == "Windows"
     cmd = ["ping", "-n", "1", "-w", "1500", ip] if win else ["ping", "-c", "1", "-W", "2", ip]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5,
+        r = subprocess.run(cmd, capture_output=True, timeout=5,
                            creationflags=0x08000000 if win else 0)  # no console flash
-        return "TTL=" in r.stdout.upper()  # a real reply, not "host unreachable"
+        out = r.stdout.decode("latin-1")  # never fails, whatever the Windows language
+        # a real reply: "TTL=" (English) or "<target ip>:" in the reply line (any language);
+        # "host unreachable" replies come from the gateway's address, not the target's
+        return "TTL=" in out.upper() or (r.returncode == 0 and f"{ip}:" in out)
     except Exception:
         return False
 
@@ -160,6 +242,7 @@ class Store:
             start TEXT, end TEXT, last_seen TEXT)""")
         self.run("""CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tv TEXT, kind TEXT, detail TEXT)""")
+        self.run("CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start)")
 
     def run(self, sql, args=(), fetch=False):
         with self.lock:
@@ -184,30 +267,43 @@ class Watcher(threading.Thread):
         self.checked = False  # becomes True after the first check finished
 
     def run(self):
-        fails, sid = 0, None
+        fails, sid, last_loop = 0, None, time.time()
         store = self.app.store
         while not self.stop_evt.is_set():
-            cfg = self.app.cfg
-            up = is_up(self.ip, cfg)
-            t = now_s()
-            if up:
-                fails = 0
-                if sid is None:
-                    sid = store.run("INSERT INTO sessions(tv,start,last_seen) VALUES(?,?,?)",
-                                    (self.name, t, t))
-                    self.on, self.since = True, t
-                else:
-                    store.run("UPDATE sessions SET last_seen=? WHERE id=?", (t, sid))
-            else:
-                fails += 1
-                if sid is not None and fails >= int(cfg["fails"]):
+            try:
+                cfg = self.app.cfg
+                up = is_up(self.ip, cfg)
+                now_ts = time.time()
+                if sid is not None and session_gap(last_loop, now_ts, max(1, int(cfg["interval"]))):
+                    # the PC was asleep or frozen: end the session when the TV was last seen
                     store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
-                    sid = None
-                    self.on, self.since = False, t
-            self.checked = True
-            self.stop_evt.wait(max(1, int(cfg["interval"])))
+                    sid, fails = None, 0
+                    self.on, self.since = False, now_s()
+                last_loop = now_ts
+                t = now_s()
+                if up:
+                    fails = 0
+                    if sid is None:
+                        sid = store.run("INSERT INTO sessions(tv,start,last_seen) VALUES(?,?,?)",
+                                        (self.name, t, t))
+                        self.on, self.since = True, t
+                    else:
+                        store.run("UPDATE sessions SET last_seen=? WHERE id=?", (t, sid))
+                else:
+                    fails += 1
+                    if sid is not None and fails >= int(cfg["fails"]):
+                        store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
+                        sid = None
+                        self.on, self.since = False, t
+                self.checked = True
+            except Exception:
+                log_error(f"watcher {self.name}: {traceback.format_exc()}")
+            self.stop_evt.wait(max(1, int(self.app.cfg.get("interval", 10))))
         if sid is not None:  # stopped by user / app closing
-            store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
+            try:
+                store.run("UPDATE sessions SET end=last_seen WHERE id=?", (sid,))
+            except Exception:
+                log_error(f"watcher {self.name} (closing): {traceback.format_exc()}")
 
 
 # --------------------------------- GUI -------------------------------------
@@ -228,7 +324,7 @@ class App:
         self.daily_cols = None
         self.tick_n = 0
 
-        root.title("TV Usage Monitor")
+        root.title(f"TV Usage Monitor (build {BUILD})")
         root.geometry("1150x660")
         root.minsize(950, 520)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -236,6 +332,9 @@ class App:
         self.mode = "staff"
         self.last_activity = time.time()
         self.tile_sig = None
+        self.pin_fails = 0
+        self.pin_locked_until = 0.0
+        self.backup_day = None
         self.owner_frame = ttk.Frame(root)
         self.build_ui()
         self.build_staff()
@@ -370,7 +469,7 @@ class App:
         cards = ttk.Frame(self.owner_frame, padding=(5, 6))
         cards.pack(fill="x", padx=5)
         self.hours_var = self.card(cards, "Today's hours (all TVs)")
-        self.rev_var = self.card(cards, "Today's revenue")
+        self.rev_var = self.card(cards, "Estimated revenue today")
         self.on_var = self.card(cards, "TVs ON now")
 
         self.tabs = ttk.Notebook(self.owner_frame)
@@ -379,7 +478,7 @@ class App:
         live = ttk.Frame(self.tabs)
         self.tabs.add(live, text="  Live status  ")
         self.live = self.make_tree(live, ("TV", "Status", "On for", "Last online", "Today",
-                                          "Revenue today", "Price/hr", "Timer", "Auto-sleep"),
+                                          "Est. revenue", "Price/hr", "Timer", "Auto-sleep"),
                                    (130, 80, 90, 210, 90, 110, 100, 170, 90))
         self.live.tag_configure("on", foreground="#0a7d0a")
         self.live.tag_configure("off", foreground="#777777")
@@ -449,9 +548,12 @@ class App:
             self.set_timer()
 
     # ---- data ----
-    def intervals(self):
-        rows = self.store.run("SELECT tv,start,COALESCE(end,last_seen),end IS NULL FROM sessions "
-                              "ORDER BY start", fetch=True)
+    def intervals(self, days=None):
+        sql, args = "SELECT tv,start,COALESCE(end,last_seen),end IS NULL FROM sessions", ()
+        if days:
+            sql += " WHERE COALESCE(end,last_seen) >= ?"
+            args = ((datetime.now() - timedelta(days=days)).strftime(FMT),)
+        rows = self.store.run(sql + " ORDER BY start", args, fetch=True)
         return [(r[0], datetime.strptime(r[1], FMT), datetime.strptime(r[2], FMT), bool(r[3]))
                 for r in rows]
 
@@ -470,15 +572,14 @@ class App:
     def tick(self):
         self.root.after(1000, self.tick)  # schedule first so a dialog can't stop the loop
         if self.tick_n % 5 == 0:          # heavier refresh every 5 seconds
-            ivs = self.intervals()
+            ivs = self.intervals(days=400)
             self.per_day_cache = self.per_day(ivs)
-            self.last_online = {}
-            for tv, s, e, _ in ivs:
-                if tv not in self.last_online or e > self.last_online[tv]:
-                    self.last_online[tv] = e
+            self.last_online = {r[0]: datetime.strptime(r[1], FMT) for r in self.store.run(
+                "SELECT tv, MAX(COALESCE(end,last_seen)) FROM sessions GROUP BY tv", fetch=True) if r[1]}
             self.refresh_daily()
             self.refresh_sessions(ivs)
             self.refresh_events()
+            self.backup_if_needed()
         self.tick_n += 1
         self.check_timers()
         self.enforce()
@@ -537,41 +638,76 @@ class App:
 
     def refresh_daily(self):
         names = [tv["name"] for tv in self.cfg["tvs"]]
-        cols = ["Date", "Day"] + names + ["Total", "Revenue"]
+        cols = ["Date", "Day"] + names + ["Total", "Est. revenue"]
         if self.daily is None or self.daily_cols != cols:  # rebuild when TV list changes
             for w in self.daily_holder.winfo_children():
                 w.destroy()
             self.daily = self.make_tree(self.daily_holder, cols, [110, 110] + [110] * len(names) + [110, 130])
             self.daily_cols = cols
-        for iid in self.daily.get_children():
-            self.daily.delete(iid)
         tot_s, tot_r = {}, {}
         for (tv, d), v in self.per_day_cache.items():  # totals include removed TVs' history
             tot_s[d] = tot_s.get(d, 0) + v
             tot_r[d] = tot_r.get(d, 0) + self.amount(v, tv)
         today = datetime.now().date()
+        rows = []
         for i in range(int(self.range_var.get().split()[0])):
             d = today - timedelta(days=i)
             secs = [self.per_day_cache.get((n, d), 0) for n in names]
-            self.daily.insert("", "end", values=[d.isoformat(), d.strftime("%A")] +
-                              [hm(s) if s else "-" for s in secs] +
-                              [hm(tot_s[d]) if d in tot_s else "-",
-                               f"{tot_r[d]:.2f} {self.cfg['currency']}" if d in tot_r else "-"])
+            rows.append([d.isoformat(), d.strftime("%A")] + [hm(x) if x else "-" for x in secs] +
+                        [hm(tot_s[d]) if d in tot_s else "-",
+                         f"{tot_r[d]:.2f} {self.cfg['currency']}" if d in tot_r else "-"])
+        self.fill_tree(self.daily, rows)
+
+    @staticmethod
+    def fill_tree(tree, rows):
+        """Replace the rows only when they changed, and keep the scroll position."""
+        sig = tuple(tuple(r) for r in rows)
+        if getattr(tree, "_sig", None) == sig:
+            return
+        tree._sig = sig
+        top = tree.yview()[0]
+        kids = tree.get_children()
+        if kids:
+            tree.delete(*kids)
+        for r in rows:
+            tree.insert("", "end", values=r)
+        tree.yview_moveto(top)
 
     def refresh_sessions(self, ivs):
-        for iid in self.sess.get_children():
-            self.sess.delete(iid)
-        for tv, s, e, running in reversed(ivs[-500:]):
-            self.sess.insert("", "end", values=(tv, s.strftime("%A"), s.strftime(FMT),
-                                                "running" if running else e.strftime(FMT),
-                                                hm((e - s).total_seconds())))
+        self.fill_tree(self.sess, [
+            (tv, s.strftime("%A"), s.strftime(FMT), "running" if running else e.strftime(FMT),
+             hm((e - s).total_seconds())) for tv, s, e, running in reversed(ivs[-500:])])
 
     def refresh_events(self):
         rows = self.store.run("SELECT ts,tv,kind,detail FROM events ORDER BY id DESC LIMIT 300", fetch=True)
-        for iid in self.events.get_children():
-            self.events.delete(iid)
-        for ts, tv, kind, detail in rows:
-            self.events.insert("", "end", values=(ts, tv, EVENT_LABELS.get(kind, kind), detail))
+        self.fill_tree(self.events, [(ts, tv, EVENT_LABELS.get(kind, kind), detail)
+                                     for ts, tv, kind, detail in rows])
+
+    def backup_if_needed(self):
+        """Once a day: copy the database (and settings) to a backups folder, keep 14 days."""
+        day = datetime.now().strftime("%Y%m%d")
+        if self.backup_day == day:
+            return
+        self.backup_day = day
+        try:
+            folder = os.path.join(APP_DIR, "backups")
+            os.makedirs(folder, exist_ok=True)
+            dst = os.path.join(folder, f"usage-{day}.db")
+            if not os.path.exists(dst):
+                with self.store.lock:
+                    src, out = sqlite3.connect(DB_FILE), sqlite3.connect(dst)
+                    try:
+                        src.backup(out)
+                    finally:
+                        out.close()
+                        src.close()
+                if os.path.exists(CONFIG_FILE):
+                    shutil.copy2(CONFIG_FILE, os.path.join(folder, f"config-{day}.json"))
+            for pattern in ("usage-*.db", "config-*.json"):
+                for old in sorted(glob.glob(os.path.join(folder, pattern)))[:-14]:
+                    os.remove(old)
+        except Exception:
+            log_error(f"backup: {traceback.format_exc()}")
 
     # ---- timers and enforcement ----
     def check_timers(self):
@@ -615,7 +751,8 @@ class App:
             since = datetime.strptime(w.since, FMT)
             if end:
                 since = max(since, end)
-            v = self.violation.setdefault(name, {"since": since, "logged": False, "last_try": None})
+            v = self.violation.setdefault(name, {"since": since, "logged": False, "last_try": None,
+                                                 "tries": 0, "gave_up": False})
             waited = (now - v["since"]).total_seconds()
             if waited < grace:
                 continue
@@ -624,10 +761,15 @@ class App:
                 self.log_event(name, "overtime" if end else "no_timer",
                                f"{hm(waited)} without a running timer")
             if (self.cfg["force_sleep"] and tv.get("sleep_key") is not None
-                    and name not in self.sleeping
-                    and (v["last_try"] is None or (now - v["last_try"]).total_seconds() >= grace)):
-                v["last_try"] = now
-                self.sleep_tv(tv, "no running timer")
+                    and name not in self.sleeping):
+                if v["tries"] < 3:
+                    if v["last_try"] is None or (now - v["last_try"]).total_seconds() >= grace:
+                        v["last_try"], v["tries"] = now, v["tries"] + 1
+                        self.sleep_tv(tv, f"no running timer (try {v['tries']} of 3)")
+                elif not v["gave_up"] and (now - v["last_try"]).total_seconds() >= grace:
+                    v["gave_up"] = True
+                    self.log_event(name, "sleep_ignored",
+                                   "still reported ON after 3 sleep commands - check Sleep setup")
 
     def alert(self, name):
         try:
@@ -740,22 +882,53 @@ class App:
         self.save_timers()
         self.log_event(name, "timer_extended", f"+{mins} min")
 
-    def do_clear(self, name):
+    def do_clear(self, name, reason=""):
         if name in self.timers:
             left = (self.timers.pop(name) - datetime.now()).total_seconds()
             self.alerted.discard(name)
             self.save_timers()
-            self.log_event(name, "timer_cleared",
-                           f"{hm(left)} were left" if left > 0 else "after the time had ended")
+            detail = f"{hm(left)} were left" if left > 0 else "after the time had ended"
+            self.log_event(name, "timer_cleared", detail + (f" - {reason}" if reason else ""))
 
     def clear_timer(self):
         name = self.selected()
         if name:
             self.do_clear(name)
 
+    def reason_dialog(self, name, left):
+        d = tk.Toplevel(self.root)
+        d.title("Stop timer")
+        d.transient(self.root)
+        d.grab_set()
+        d.resizable(False, False)
+        res = {}
+        f = ttk.Frame(d, padding=20)
+        f.pack()
+        ttk.Label(f, justify="center", font=(FONT, 11, "bold"),
+                  text=f"Stop the timer for {name}?\n{hm(left)} of paid time is still left.\n"
+                       "Why are you stopping it?").pack(pady=(0, 12))
+
+        def pick(text):
+            res["r"] = text
+            d.destroy()
+
+        for text in ("Customer left early", "Entered by mistake", "Refund / other"):
+            ttk.Button(f, text=text, width=28, command=lambda t=text: pick(t)).pack(pady=3)
+        ttk.Button(f, text="Cancel (keep the timer)", width=28, command=d.destroy).pack(pady=(10, 0))
+        d.bind("<Escape>", lambda _e: d.destroy())
+        self.root.wait_window(d)
+        return res.get("r")
+
     def stop_timer(self, name):
-        if messagebox.askyesno("Stop timer", f"Stop the timer for {name}?\nThis ends the paid time now.",
-                               parent=self.root):
+        end = self.timers.get(name)
+        if not end:
+            return
+        left = (end - datetime.now()).total_seconds()
+        if left > 60:
+            reason = self.reason_dialog(name, left)
+            if reason:
+                self.do_clear(name, reason)
+        elif messagebox.askyesno("Stop timer", f"Stop the timer for {name}?", parent=self.root):
             self.do_clear(name)
 
     def start_custom(self, name):
@@ -793,6 +966,12 @@ class App:
             nm, ipv, rt = n.get().strip(), i.get().strip(), r.get().strip()
             if not nm or not ipv:
                 msg.set("Enter a name and an IP address")
+                return
+            if not valid_host(ipv):
+                msg.set("That is not a valid IP address (example: 192.168.1.50)")
+                return
+            if any(t["ip"] == ipv and t["name"] != name for t in self.cfg["tvs"]):
+                msg.set("Another TV already uses that IP address")
                 return
             if nm in [t["name"] for t in self.cfg["tvs"]] and not (editing and nm == name):
                 msg.set("That name already exists")
@@ -1072,7 +1251,8 @@ class App:
              "fails": tk.StringVar(value=str(self.cfg["fails"])),
              "grace": tk.StringVar(value=str(self.cfg["grace"])),
              "require_timer": tk.BooleanVar(value=self.cfg["require_timer"]),
-             "force_sleep": tk.BooleanVar(value=self.cfg["force_sleep"])}
+             "force_sleep": tk.BooleanVar(value=self.cfg["force_sleep"]),
+             "autostart": tk.BooleanVar(value=autostart_enabled())}
         rows = (("Detection method", ttk.Combobox(f, textvariable=v["check"], values=("ping", "tcp"),
                                                   state="readonly", width=10)),
                 ("TCP port (tcp only)", ttk.Entry(f, textvariable=v["tcp_port"], width=12)),
@@ -1101,6 +1281,8 @@ class App:
                                 grace=max(5, int(v["grace"].get())),
                                 require_timer=bool(v["require_timer"].get()),
                                 force_sleep=bool(v["force_sleep"].get()))
+                if sys.platform == "win32":
+                    set_autostart(bool(v["autostart"].get()))
             except ValueError:
                 messagebox.showerror("Settings", "Port, interval, failed checks and grace must be numbers.")
                 return
@@ -1108,10 +1290,13 @@ class App:
             self.save_cfg()
             d.destroy()
 
+        ttk.Checkbutton(f, text="Start the app when Windows starts", variable=v["autostart"],
+                        state="normal" if sys.platform == "win32" else "disabled").grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Button(f, text="Change owner PIN...", command=self.change_pin).grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=(6, 2))
+            row=10, column=0, columnspan=2, sticky="w", pady=(6, 2))
         b = ttk.Frame(f)
-        b.grid(row=10, column=0, columnspan=2, pady=(8, 0))
+        b.grid(row=11, column=0, columnspan=2, pady=(8, 0))
         ttk.Button(b, text="Save", command=ok).pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left", padx=4)
         d.bind("<Return>", ok)
@@ -1124,7 +1309,7 @@ class App:
             return
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow(["tv", "day", "start", "end", "duration_hours", f"revenue_{self.cfg['currency']}"])
+            w.writerow(["tv", "day", "start", "end", "duration_hours", f"est_revenue_{self.cfg['currency']}"])
             for tv, s, e, running in self.intervals():
                 hrs = (e - s).total_seconds() / 3600
                 w.writerow([tv, s.strftime("%A"), s.strftime(FMT),
@@ -1201,6 +1386,29 @@ class App:
             self.set_pin(pin)
             messagebox.showinfo("Owner PIN", "The PIN was changed.")
 
+    def verify_owner(self, title, prompt):
+        """Ask for the PIN; 3 wrong tries lock the prompt for 30 s, then 2 min, then 10 min."""
+        left = self.pin_locked_until - time.time()
+        if left > 0:
+            messagebox.showwarning(title, f"Too many wrong PINs.\nTry again in {int(left) + 1} seconds.",
+                                   parent=self.root)
+            return False
+        pin = self.ask_pin(title, prompt)
+        if pin is None:
+            return False
+        if self.pin_ok(pin):
+            self.pin_fails = 0
+            return True
+        self.pin_fails += 1
+        self.log_event("-", "pin_failed", f"attempt {self.pin_fails}")
+        if self.pin_fails % 3 == 0:
+            wait = (30, 120, 600)[min(self.pin_fails // 3 - 1, 2)]
+            self.pin_locked_until = time.time() + wait
+            messagebox.showerror(title, f"Wrong PIN.\nLocked for {wait} seconds.", parent=self.root)
+        else:
+            messagebox.showerror(title, "Wrong PIN.", parent=self.root)
+        return False
+
     def enter_owner(self):
         if not self.cfg.get("pin"):
             pin = self.ask_pin("Create owner PIN", "Choose an owner PIN (4 or more digits). Staff cannot "
@@ -1208,16 +1416,8 @@ class App:
             if not pin:
                 return
             self.set_pin(pin)
-        else:
-            for _ in range(3):
-                pin = self.ask_pin("Owner PIN", "Enter the owner PIN:")
-                if pin is None:
-                    return
-                if self.pin_ok(pin):
-                    break
-                messagebox.showerror("Owner PIN", "Wrong PIN.")
-            else:
-                return
+        elif not self.verify_owner("Owner PIN", "Enter the owner PIN:"):
+            return
         self.show_owner()
 
     def show_owner(self):
@@ -1351,11 +1551,7 @@ class App:
 
     def on_close(self):
         if self.cfg.get("pin") and self.mode == "staff":
-            pin = self.ask_pin("Close the app", "Enter the owner PIN to close the app:")
-            if pin is None:
-                return
-            if not self.pin_ok(pin):
-                messagebox.showerror("Owner PIN", "Wrong PIN.")
+            if not self.verify_owner("Close the app", "Enter the owner PIN to close the app:"):
                 return
         elif not messagebox.askyesno("Exit", "Monitoring stops while the app is closed.\nExit now?"):
             return
@@ -1364,7 +1560,29 @@ class App:
         self.root.destroy()
 
 
+def acquire_single_instance():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", SINGLE_PORT))
+        sock.listen(1)
+    except OSError:
+        return None
+    return sock
+
+
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:  # sharp text on high-DPI screens
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    instance_lock = acquire_single_instance()  # keep a reference so the port stays taken
     root = tk.Tk()
+    if instance_lock is None:
+        root.withdraw()
+        messagebox.showinfo("TV Usage Monitor", "The app is already running.\nLook for it in the taskbar.")
+        sys.exit(0)
+    root.report_callback_exception = lambda *exc: log_error("".join(traceback.format_exception(*exc)))
     App(root)
     root.mainloop()
