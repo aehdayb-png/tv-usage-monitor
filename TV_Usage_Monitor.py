@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -142,6 +143,89 @@ def set_autostart(on):
     except OSError as e:
         log_error(f"autostart: {e}")
         return False
+
+
+TL_COLORS = {"ok": "#4ade80", "over": "#facc15", "none": "#f87171", "na": "#93c5fd", "short": "#d1d5db"}
+TL_ROW_BG = {"ok": "#ecfdf3", "over": "#fefce8", "none": "#fef2f2", "na": "#eff6ff", "short": "#f3f4f6"}
+
+
+def timer_minutes(detail):
+    m = re.search(r"(\d+)\s*min", detail or "")
+    return int(m.group(1)) if m else 0
+
+
+def timer_windows(events):
+    """Replay one TV's timer events [(ts, kind, minutes)] into paid windows [(start, end)]."""
+    wins, cur = [], None
+    for ts, kind, mins in events:
+        if kind == "timer_set":
+            if cur:
+                wins.append(tuple(cur))
+            cur = [ts, ts + timedelta(minutes=mins)]
+        elif kind == "timer_extended" and cur:
+            cur[1] = max(cur[1], ts) + timedelta(minutes=mins)
+        elif kind in ("timer_cleared", "timer_dropped") and cur:
+            cur[1] = min(cur[1], ts)
+            wins.append(tuple(cur))
+            cur = None
+    if cur:
+        wins.append(tuple(cur))
+    return wins
+
+
+def summarize_sessions(rows, ev_by_tv, first_timer, day_start):
+    """Compare how long each TV session lasted with the time that was paid for (timers)."""
+    day_end = day_start + timedelta(days=1)
+    wins = {tv: timer_windows(evs) for tv, evs in ev_by_tv.items()}
+    out = []
+    for tv, s, e, running in rows:
+        played = (e - s).total_seconds() / 60
+        overlap = paid_total = 0.0
+        for ws, we in wins.get(tv, []):
+            o = (min(e, we) - max(s, ws)).total_seconds() / 60
+            if o > 0:
+                overlap += o
+                paid_total += (we - ws).total_seconds() / 60
+        used = first_timer is not None and s >= first_timer - timedelta(minutes=5)
+        if played < 3:
+            status = "short"
+        elif not used:
+            status = "na"        # timers were not in use yet, so nothing to compare
+        elif overlap < 0.5:
+            status = "none"      # TV was on, no timer was ever started
+        elif played - overlap > 5:
+            status = "over"      # played more than was paid
+        else:
+            status = "ok"
+        out.append({"tv": tv, "start": s, "end": e, "running": running,
+                    "s": max(s, day_start), "e": min(e, day_end), "played": played,
+                    "paid_total": paid_total, "status": status, "over": max(0.0, played - overlap)})
+    return out
+
+
+def timeline_range(spans):
+    """Hour range [lo, hi] to draw, from (start_hour, end_hour) pairs; at least 6 hours wide."""
+    if not spans:
+        return 8, 24
+    lo = max(0, int(min(a for a, _ in spans)) - 1)
+    hi = min(24, math.ceil(max(b for _, b in spans)) + 1)
+    if hi - lo < 6:
+        hi = min(24, lo + 6)
+        lo = max(0, hi - 6)
+    return lo, hi
+
+
+def status_text(d):
+    st = d["status"]
+    if st == "ok":
+        return "Paid time covers it"
+    if st == "over":
+        return f"Over by {hm(d['over'] * 60)}"
+    if st == "none":
+        return "No timer recorded"
+    if st == "short":
+        return "Very short (under 3 min)"
+    return "-"
 
 
 def hm(sec):
@@ -335,6 +419,9 @@ class App:
         self.pin_fails = 0
         self.pin_locked_until = 0.0
         self.backup_day = None
+        self.tl_day = datetime.now().date()
+        self.tl_sig = None
+        self.tl_data, self.tl_names, self.tl_sel = [], [], None
         self.owner_frame = ttk.Frame(root)
         self.build_ui()
         self.build_staff()
@@ -499,6 +586,44 @@ class App:
                                    text="No TVs yet.\n\nClick  \"+  Add TV\"  above, enter a name and the\n"
                                         "TV's IP address, then press  \"Test now\".")
 
+        tl = ttk.Frame(self.tabs)
+        self.tabs.add(tl, text="  Day timeline  ")
+        nav = ttk.Frame(tl)
+        nav.pack(fill="x", pady=(8, 4))
+        ttk.Button(nav, text="\u25c0", width=3, command=lambda: self.tl_move(-1)).pack(side="left", padx=(8, 4))
+        self.tl_title = tk.StringVar()
+        ttk.Label(nav, textvariable=self.tl_title, font=(FONT, 12, "bold"), width=30,
+                  anchor="center").pack(side="left")
+        ttk.Button(nav, text="\u25b6", width=3, command=lambda: self.tl_move(1)).pack(side="left", padx=4)
+        ttk.Button(nav, text="Today", command=lambda: self.tl_move(0)).pack(side="left", padx=8)
+        for color, text in (("ok", "Paid time covers it"), ("over", "Played longer than paid"),
+                            ("none", "No timer recorded")):
+            tk.Label(nav, bg=TL_COLORS[color], width=2, relief="solid", bd=1).pack(side="left", padx=(16, 4))
+            ttk.Label(nav, text=text).pack(side="left")
+        self.tl_canvas = tk.Canvas(tl, bg="white", height=160, highlightthickness=1,
+                                   highlightbackground="#d5d5d5")
+        self.tl_canvas.pack(fill="x", padx=8)
+        self.tl_canvas.bind("<Configure>", lambda e: self.refresh_timeline(force=True))
+        self.tl_info = tk.StringVar(value="Click a bar (or a session below) to see its details.")
+        ttk.Label(tl, textvariable=self.tl_info, padding=(10, 6)).pack(fill="x")
+        holder = ttk.Frame(tl)
+        holder.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        cols = ("Time", "Played", "Timer paid", "Status", "Est. revenue")
+        self.tl_tree = ttk.Treeview(holder, columns=cols, show="tree headings", selectmode="browse")
+        self.tl_tree.heading("#0", text="TV / session")
+        self.tl_tree.column("#0", width=300)
+        for c, w in zip(cols, (150, 90, 100, 190, 120)):
+            self.tl_tree.heading(c, text=c)
+            self.tl_tree.column(c, width=w, anchor="center")
+        sbar = ttk.Scrollbar(holder, orient="vertical", command=self.tl_tree.yview)
+        self.tl_tree.configure(yscrollcommand=sbar.set)
+        sbar.pack(side="right", fill="y")
+        self.tl_tree.pack(fill="both", expand=True)
+        for st, bg in TL_ROW_BG.items():
+            self.tl_tree.tag_configure(st, background=bg)
+        self.tl_tree.bind("<<TreeviewSelect>>", self.tl_on_select)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.refresh_timeline(force=True))
+
         daily = ttk.Frame(self.tabs)
         self.tabs.add(daily, text="  Hours per day  ")
         top = ttk.Frame(daily)
@@ -580,6 +705,7 @@ class App:
             self.refresh_sessions(ivs)
             self.refresh_events()
             self.backup_if_needed()
+            self.refresh_timeline()
         self.tick_n += 1
         self.check_timers()
         self.enforce()
@@ -635,6 +761,156 @@ class App:
                 self.live.item(name, values=vals, tags=(tag,))
             else:
                 self.live.insert("", "end", iid=name, values=vals, tags=(tag,))
+
+    # ---- day timeline: one row per TV, one bar per ON period ----
+    def tl_move(self, delta):
+        today = datetime.now().date()
+        self.tl_day = today if delta == 0 else min(today, self.tl_day + timedelta(days=delta))
+        self.tl_sel = None
+        self.refresh_timeline(force=True)
+
+    def build_timeline(self, day_start):
+        day_end = day_start + timedelta(days=1)
+        fs = lambda d: d.strftime(FMT)
+        rows = self.store.run(
+            "SELECT tv,start,COALESCE(end,last_seen),end IS NULL FROM sessions "
+            "WHERE start < ? AND COALESCE(end,last_seen) > ? ORDER BY start",
+            (fs(day_end), fs(day_start)), fetch=True)
+        sessions = [(r[0], datetime.strptime(r[1], FMT), datetime.strptime(r[2], FMT), bool(r[3]))
+                    for r in rows]
+        evs = self.store.run(
+            "SELECT ts,tv,kind,detail FROM events WHERE kind IN "
+            "('timer_set','timer_extended','timer_cleared','timer_dropped') AND ts >= ? AND ts < ? ORDER BY id",
+            (fs(day_start - timedelta(days=1)), fs(day_end + timedelta(hours=1))), fetch=True)
+        by_tv = {}
+        for ts, tv, kind, detail in evs:
+            by_tv.setdefault(tv, []).append((datetime.strptime(ts, FMT), kind, timer_minutes(detail)))
+        first = self.store.run("SELECT MIN(ts) FROM events WHERE kind='timer_set'", fetch=True)[0][0]
+        first_dt = datetime.strptime(first, FMT) if first else None
+        data = summarize_sessions(sessions, by_tv, first_dt, day_start)
+        order = {t["name"]: i for i, t in enumerate(self.cfg["tvs"])}
+        data.sort(key=lambda d: (order.get(d["tv"], 999), d["start"]))
+        return data
+
+    def refresh_timeline(self, force=False):
+        if self.mode != "owner":
+            return
+        try:
+            if self.tabs.index(self.tabs.select()) != 1:
+                return
+        except tk.TclError:
+            return
+        day_start = datetime.combine(self.tl_day, datetime.min.time())
+        data = self.build_timeline(day_start)
+        names = [t["name"] for t in self.cfg["tvs"]]
+        for d in data:
+            if d["tv"] not in names:
+                names.append(d["tv"])
+        sig = (self.tl_day, self.tl_canvas.winfo_width(), tuple(names), self.tl_sel,
+               tuple((d["tv"], d["start"], d["end"], d["status"], d["paid_total"]) for d in data))
+        if sig == self.tl_sig and not force:
+            return
+        self.tl_sig, self.tl_data, self.tl_names = sig, data, names
+        today = datetime.now().date()
+        self.tl_title.set(f"{self.tl_day:%A %d %B %Y}" + ("  (today)" if self.tl_day == today else ""))
+        self.tl_draw()
+        self.tl_fill_tree()
+
+    def tl_draw(self):
+        c = self.tl_canvas
+        c.delete("all")
+        width = max(c.winfo_width(), 700)
+        names, data = self.tl_names, self.tl_data
+        day_start = datetime.combine(self.tl_day, datetime.min.time())
+        hours = lambda dt: (dt - day_start).total_seconds() / 3600
+        lo, hi = timeline_range([(hours(d["s"]), hours(d["e"])) for d in data])
+        left, right, top, row_h = 150, 20, 30, 38
+        rows = max(1, len(names))
+        c.configure(height=top + row_h * rows + 12)
+        span_px = width - left - right
+        x = lambda h: left + (h - lo) / (hi - lo) * span_px
+        step = 1 if hi - lo <= 14 else 2
+        for h in range(lo, hi + 1):
+            gx = x(h)
+            c.create_line(gx, top - 6, gx, top + row_h * rows, fill="#eef0f3")
+            if (h - lo) % step == 0:
+                c.create_text(gx, top - 16, text=f"{h % 24:02d}:00", fill="#6b7280", font=(FONT, 9))
+        counts = {}
+        for d in data:
+            counts[d["tv"]] = counts.get(d["tv"], 0) + 1
+        for i, name in enumerate(names):
+            mid = top + i * row_h + row_h / 2
+            c.create_line(left, mid, width - right, mid, fill="#e5e7eb")
+            c.create_text(10, mid - 7, text=name, anchor="w", font=(FONT, 11, "bold"), fill="#111827")
+            n = counts.get(name, 0)
+            c.create_text(10, mid + 9, text=f"{n} session{'s' if n != 1 else ''}", anchor="w",
+                          font=(FONT, 9), fill="#6b7280")
+        row_of = {n: i for i, n in enumerate(names)}
+        for idx, d in enumerate(data):
+            y = top + row_of[d["tv"]] * row_h
+            x1 = x(hours(d["s"]))
+            x2 = max(x1 + 4, x(hours(d["e"])))
+            tag, picked = f"bar{idx}", idx == self.tl_sel
+            kw = {"dash": (4, 2)} if d["running"] and not picked else {}
+            c.create_rectangle(x1, y + 6, x2, y + row_h - 6, fill=TL_COLORS[d["status"]],
+                               outline="#111827" if picked else "#6b7280", width=3 if picked else 1,
+                               tags=(tag,), **kw)
+            if x2 - x1 > 95:
+                end_txt = "now" if d["running"] else f"{d['end']:%H:%M}"
+                c.create_text((x1 + x2) / 2, y + row_h / 2, text=f"{d['start']:%H:%M} - {end_txt}",
+                              font=(FONT, 9, "bold"), fill="#111827", tags=(tag,))
+            c.tag_bind(tag, "<Button-1>", lambda e, k=idx: self.tl_select(k))
+        if self.tl_day == datetime.now().date():
+            nh = hours(datetime.now())
+            if lo <= nh <= hi:
+                c.create_line(x(nh), top - 6, x(nh), top + row_h * rows, fill="#dc2626", width=2)
+
+    def tl_fill_tree(self):
+        t = self.tl_tree
+        kids = t.get_children()
+        if kids:
+            t.delete(*kids)
+        if not self.tl_data:
+            t.insert("", "end", text="No sessions on this day", values=("", "", "", "", ""))
+            return
+        by_tv = {}
+        for idx, d in enumerate(self.tl_data):
+            by_tv.setdefault(d["tv"], []).append((idx, d))
+        for name in self.tl_names:
+            items = by_tv.get(name)
+            if not items:
+                continue
+            total = sum(d["played"] for _, d in items) * 60
+            parent = t.insert("", "end", iid=f"tv:{name}", open=True,
+                              text=f"{name}  -  {len(items)} session{'s' if len(items) != 1 else ''}, "
+                                   f"{hm(total)} total",
+                              values=("", "", "", "", self.money(total, name)))
+            for j, (idx, d) in enumerate(items, 1):
+                end_txt = "running" if d["running"] else f"{d['end']:%H:%M}"
+                t.insert(parent, "end", iid=f"s{idx}", text=f"      Session {j}", tags=(d["status"],),
+                         values=(f"{d['start']:%H:%M} - {end_txt}", hm(d["played"] * 60),
+                                 f"{d['paid_total']:.0f} min" if d["paid_total"] else "-",
+                                 status_text(d), self.money(d["played"] * 60, name)))
+        if self.tl_sel is not None and t.exists(f"s{self.tl_sel}"):
+            t.selection_set(f"s{self.tl_sel}")
+
+    def tl_on_select(self, _e=None):
+        sel = self.tl_tree.selection()
+        if sel and sel[0].startswith("s") and sel[0][1:].isdigit() and int(sel[0][1:]) != self.tl_sel:
+            self.tl_select(int(sel[0][1:]))
+
+    def tl_select(self, idx):
+        if idx >= len(self.tl_data):
+            return
+        d = self.tl_data[idx]
+        end_txt = "still running" if d["running"] else f"{d['end']:%H:%M}"
+        paid = f"timer {d['paid_total']:.0f} min" if d["paid_total"] else "no timer"
+        note = "   (started the day before)" if d["start"] < d["s"] else ""
+        self.tl_info.set(f"{d['tv']}:  {d['start']:%H:%M} to {end_txt}{note}   |   played "
+                         f"{hm(d['played'] * 60)}   |   {paid}   |   est. {self.money(d['played'] * 60, d['tv'])}"
+                         f"   |   {status_text(d)}")
+        self.tl_sel = idx
+        self.refresh_timeline(force=True)
 
     def refresh_daily(self):
         names = [tv["name"] for tv in self.cfg["tvs"]]
