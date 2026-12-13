@@ -72,6 +72,7 @@ EVENT_LABELS = {
     "sleep_failed": "Sleep command failed",
     "sleep_ignored": "TV still on after sleep commands",
     "pin_failed": "Wrong owner PIN entered",
+    "payment": "Payment received",
 }
 
 
@@ -215,6 +216,28 @@ def timeline_range(spans):
     return lo, hi
 
 
+def match_payments(data, payments):
+    """Add collected money to each session. payments: [(ts, tv, amount, expected)]."""
+    for d in data:
+        d["collected"], d["pay_expected"] = 0.0, 0.0
+    for ts, tv, amount, expected in payments:
+        cands = [d for d in data if d["tv"] == tv and
+                 d["start"] - timedelta(minutes=1) <= ts <= d["end"] + timedelta(minutes=5)]
+        if cands:
+            best = max(cands, key=lambda d: d["start"])
+            best["collected"] += amount
+            best["pay_expected"] += expected
+    return data
+
+
+def cash_gap(d, due, tol, first_pay):
+    """Money still missing for a session (0 = fine, None = payments were not recorded yet)."""
+    if first_pay is None or d["start"] < first_pay - timedelta(minutes=5) or d["status"] == "short":
+        return None
+    gap = due - d["collected"]
+    return gap if gap > tol else 0.0
+
+
 def status_text(d):
     st = d["status"]
     if st == "ok":
@@ -326,7 +349,10 @@ class Store:
             start TEXT, end TEXT, last_seen TEXT)""")
         self.run("""CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tv TEXT, kind TEXT, detail TEXT)""")
+        self.run("""CREATE TABLE IF NOT EXISTS payments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tv TEXT, amount REAL, expected REAL, minutes INTEGER)""")
         self.run("CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start)")
+        self.run("CREATE INDEX IF NOT EXISTS idx_payments_ts ON payments(ts)")
 
     def run(self, sql, args=(), fetch=False):
         with self.lock:
@@ -404,6 +430,7 @@ class App:
         self.violation = {}       # tv name -> info about "on without a timer"
         self.sleeping = set()     # TVs with a sleep command in progress
         self.per_day_cache = {}
+        self.pay_day_cache = {}   # date -> money recorded that day
         self.last_online = {}     # tv name -> datetime it was last seen ON
         self.daily_cols = None
         self.tick_n = 0
@@ -557,6 +584,7 @@ class App:
         cards.pack(fill="x", padx=5)
         self.hours_var = self.card(cards, "Today's hours (all TVs)")
         self.rev_var = self.card(cards, "Estimated revenue today")
+        self.cash_var = self.card(cards, "Money recorded today")
         self.on_var = self.card(cards, "TVs ON now")
 
         self.tabs = ttk.Notebook(self.owner_frame)
@@ -604,15 +632,17 @@ class App:
                                    highlightbackground="#d5d5d5")
         self.tl_canvas.pack(fill="x", padx=8)
         self.tl_canvas.bind("<Configure>", lambda e: self.refresh_timeline(force=True))
+        self.tl_sum = tk.StringVar()
+        ttk.Label(tl, textvariable=self.tl_sum, font=(FONT, 11, "bold"), padding=(10, 6, 10, 0)).pack(fill="x")
         self.tl_info = tk.StringVar(value="Click a bar (or a session below) to see its details.")
         ttk.Label(tl, textvariable=self.tl_info, padding=(10, 6)).pack(fill="x")
         holder = ttk.Frame(tl)
         holder.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-        cols = ("Time", "Played", "Timer paid", "Status", "Est. revenue")
+        cols = ("Time", "Played", "Timer paid", "Status", "Est. revenue", "Money received")
         self.tl_tree = ttk.Treeview(holder, columns=cols, show="tree headings", selectmode="browse")
         self.tl_tree.heading("#0", text="TV / session")
         self.tl_tree.column("#0", width=300)
-        for c, w in zip(cols, (150, 90, 100, 190, 120)):
+        for c, w in zip(cols, (140, 80, 90, 170, 100, 150)):
             self.tl_tree.heading(c, text=c)
             self.tl_tree.column(c, width=w, anchor="center")
         sbar = ttk.Scrollbar(holder, orient="vertical", command=self.tl_tree.yview)
@@ -701,6 +731,8 @@ class App:
             self.per_day_cache = self.per_day(ivs)
             self.last_online = {r[0]: datetime.strptime(r[1], FMT) for r in self.store.run(
                 "SELECT tv, MAX(COALESCE(end,last_seen)) FROM sessions GROUP BY tv", fetch=True) if r[1]}
+            self.pay_day_cache = {datetime.strptime(r[0], "%Y-%m-%d").date(): r[1] for r in self.store.run(
+                "SELECT substr(ts,1,10), SUM(amount) FROM payments GROUP BY 1", fetch=True)}
             self.refresh_daily()
             self.refresh_sessions(ivs)
             self.refresh_events()
@@ -723,6 +755,7 @@ class App:
         self.hours_var.set(hm(secs))
         self.rev_var.set(f"{rev:.2f} {self.cfg['currency']}")
         self.on_var.set(f"{on} of {len(self.watchers)}")
+        self.cash_var.set(f"{self.pay_day_cache.get(today, 0):.2f} {self.cfg['currency']}")
         self.status_var.set(f"Checking every {self.cfg['interval']}s via {self.cfg['check']}   |   "
                             f"{datetime.now():%A %Y-%m-%d  %H:%M:%S}")
 
@@ -788,6 +821,14 @@ class App:
         first = self.store.run("SELECT MIN(ts) FROM events WHERE kind='timer_set'", fetch=True)[0][0]
         first_dt = datetime.strptime(first, FMT) if first else None
         data = summarize_sessions(sessions, by_tv, first_dt, day_start)
+        pays = self.store.run(
+            "SELECT ts,tv,amount,expected FROM payments WHERE ts >= ? AND ts < ? ORDER BY id",
+            (fs(day_start - timedelta(days=1)), fs(day_end + timedelta(hours=1))), fetch=True)
+        match_payments(data, [(datetime.strptime(a, FMT), b, c, e) for a, b, c, e in pays])
+        fp = self.store.run("SELECT MIN(ts) FROM payments", fetch=True)[0][0]
+        first_pay = datetime.strptime(fp, FMT) if fp else None
+        for d in data:
+            d["gap"] = cash_gap(d, self.amount(d["played"] * 60, d["tv"]), self.amount(300, d["tv"]), first_pay)
         order = {t["name"]: i for i, t in enumerate(self.cfg["tvs"])}
         data.sort(key=lambda d: (order.get(d["tv"], 999), d["start"]))
         return data
@@ -806,8 +847,10 @@ class App:
         for d in data:
             if d["tv"] not in names:
                 names.append(d["tv"])
+        self.tl_sum.set(self.day_summary(self.tl_day, data))
         sig = (self.tl_day, self.tl_canvas.winfo_width(), tuple(names), self.tl_sel,
-               tuple((d["tv"], d["start"], d["end"], d["status"], d["paid_total"]) for d in data))
+               tuple((d["tv"], d["start"], d["end"], d["status"], d["paid_total"], d["collected"], d["gap"])
+                     for d in data), self.tl_sum.get())
         if sig == self.tl_sig and not force:
             return
         self.tl_sig, self.tl_data, self.tl_names = sig, data, names
@@ -815,6 +858,19 @@ class App:
         self.tl_title.set(f"{self.tl_day:%A %d %B %Y}" + ("  (today)" if self.tl_day == today else ""))
         self.tl_draw()
         self.tl_fill_tree()
+
+    def day_summary(self, day, data):
+        a = datetime.combine(day, datetime.min.time()).strftime(FMT)
+        b = datetime.combine(day + timedelta(days=1), datetime.min.time()).strftime(FMT)
+        got = self.store.run("SELECT COALESCE(SUM(amount),0), COUNT(*) FROM payments WHERE ts>=? AND ts<?",
+                             (a, b), fetch=True)[0]
+        cur = self.cfg["currency"]
+        est = sum(self.amount((d["e"] - d["s"]).total_seconds(), d["tv"]) for d in data)
+        missing = sum(d["gap"] or 0 for d in data)
+        txt = f"Day total:  TV time worth {est:.2f} {cur}   |   money recorded {got[0]:.2f} {cur} ({got[1]} payments)"
+        if missing > 0:
+            txt += f"   |   NOT PAID FOR: {missing:.2f} {cur}"
+        return txt
 
     def tl_draw(self):
         c = self.tl_canvas
@@ -871,7 +927,7 @@ class App:
         if kids:
             t.delete(*kids)
         if not self.tl_data:
-            t.insert("", "end", text="No sessions on this day", values=("", "", "", "", ""))
+            t.insert("", "end", text="No sessions on this day", values=("", "", "", "", "", ""))
             return
         by_tv = {}
         for idx, d in enumerate(self.tl_data):
@@ -884,15 +940,24 @@ class App:
             parent = t.insert("", "end", iid=f"tv:{name}", open=True,
                               text=f"{name}  -  {len(items)} session{'s' if len(items) != 1 else ''}, "
                                    f"{hm(total)} total",
-                              values=("", "", "", "", self.money(total, name)))
+                              values=("", "", "", "", self.money(total, name),
+                                      f"{sum(d['collected'] for _, d in items):.2f} {self.cfg['currency']}"))
             for j, (idx, d) in enumerate(items, 1):
                 end_txt = "running" if d["running"] else f"{d['end']:%H:%M}"
                 t.insert(parent, "end", iid=f"s{idx}", text=f"      Session {j}", tags=(d["status"],),
                          values=(f"{d['start']:%H:%M} - {end_txt}", hm(d["played"] * 60),
                                  f"{d['paid_total']:.0f} min" if d["paid_total"] else "-",
-                                 status_text(d), self.money(d["played"] * 60, name)))
+                                 status_text(d), self.money(d["played"] * 60, name), self.cash_text(d)))
         if self.tl_sel is not None and t.exists(f"s{self.tl_sel}"):
             t.selection_set(f"s{self.tl_sel}")
+
+    def cash_text(self, d):
+        cur = self.cfg["currency"]
+        if d["gap"] is None:
+            return "-"
+        if d["gap"] > 0:
+            return f"{d['collected']:.2f} - MISSING {d['gap']:.2f}"
+        return f"{d['collected']:.2f} {cur}"
 
     def tl_on_select(self, _e=None):
         sel = self.tl_tree.selection()
@@ -908,17 +973,17 @@ class App:
         note = "   (started the day before)" if d["start"] < d["s"] else ""
         self.tl_info.set(f"{d['tv']}:  {d['start']:%H:%M} to {end_txt}{note}   |   played "
                          f"{hm(d['played'] * 60)}   |   {paid}   |   est. {self.money(d['played'] * 60, d['tv'])}"
-                         f"   |   {status_text(d)}")
+                         f"   |   {status_text(d)}   |   money received: {self.cash_text(d)}")
         self.tl_sel = idx
         self.refresh_timeline(force=True)
 
     def refresh_daily(self):
         names = [tv["name"] for tv in self.cfg["tvs"]]
-        cols = ["Date", "Day"] + names + ["Total", "Est. revenue"]
+        cols = ["Date", "Day"] + names + ["Total", "Est. revenue", "Money recorded"]
         if self.daily is None or self.daily_cols != cols:  # rebuild when TV list changes
             for w in self.daily_holder.winfo_children():
                 w.destroy()
-            self.daily = self.make_tree(self.daily_holder, cols, [110, 110] + [110] * len(names) + [110, 130])
+            self.daily = self.make_tree(self.daily_holder, cols, [110, 110] + [110] * len(names) + [110, 130, 130])
             self.daily_cols = cols
         tot_s, tot_r = {}, {}
         for (tv, d), v in self.per_day_cache.items():  # totals include removed TVs' history
@@ -931,7 +996,8 @@ class App:
             secs = [self.per_day_cache.get((n, d), 0) for n in names]
             rows.append([d.isoformat(), d.strftime("%A")] + [hm(x) if x else "-" for x in secs] +
                         [hm(tot_s[d]) if d in tot_s else "-",
-                         f"{tot_r[d]:.2f} {self.cfg['currency']}" if d in tot_r else "-"])
+                         f"{tot_r[d]:.2f} {self.cfg['currency']}" if d in tot_r else "-",
+                         f"{self.pay_day_cache[d]:.2f} {self.cfg['currency']}" if d in self.pay_day_cache else "-"])
         self.fill_tree(self.daily, rows)
 
     @staticmethod
@@ -1143,13 +1209,20 @@ class App:
         if not (w and w.on):
             messagebox.showinfo("Timer", f"{name} is OFF.\nTurn the TV on first.", parent=self.root)
             return
+        paid = self.ask_payment(name, mins)
+        if paid is None:
+            return
         self.timers[name] = datetime.now() + timedelta(minutes=mins)
         self.alerted.discard(name)
         self.violation.pop(name, None)
         self.save_timers()
         self.log_event(name, "timer_set", f"{mins} min")
+        self.record_payment(name, mins, paid)
 
     def extend_timer(self, name, mins):
+        paid = self.ask_payment(name, mins)
+        if paid is None:
+            return
         now = datetime.now()
         end = self.timers.get(name)
         self.timers[name] = (end if end and end > now else now) + timedelta(minutes=mins)
@@ -1157,6 +1230,58 @@ class App:
         self.violation.pop(name, None)
         self.save_timers()
         self.log_event(name, "timer_extended", f"+{mins} min")
+        self.record_payment(name, mins, paid)
+
+    def record_payment(self, name, mins, paid):
+        price = self.amount(mins * 60, name)
+        self.store.run("INSERT INTO payments(ts,tv,amount,expected,minutes) VALUES(?,?,?,?,?)",
+                       (now_s(), name, paid, price, mins))
+        cur = self.cfg["currency"]
+        note = "" if abs(paid - price) < 0.005 else f" (price was {price:.2f})"
+        self.log_event(name, "payment", f"{paid:.2f} {cur} for {mins} min{note}")
+
+    def ask_payment(self, name, mins):
+        """Ask the staff how much money was received. Returns the amount, or None if cancelled."""
+        price = self.amount(mins * 60, name)
+        cur = self.cfg["currency"]
+        d = tk.Toplevel(self.root)
+        d.title("Payment")
+        d.transient(self.root)
+        d.grab_set()
+        d.resizable(False, False)
+        res = {}
+        f = ttk.Frame(d, padding=22)
+        f.pack()
+        ttk.Label(f, justify="center", font=(FONT, 13, "bold"),
+                  text=f"{name}  -  {mins} min\nTake  {price:.2f} {cur}  from the customer").pack(pady=(0, 10))
+        ttk.Label(f, text="Money received:").pack()
+        var = tk.StringVar(value=f"{price:g}")
+        e = ttk.Entry(f, textvariable=var, width=10, justify="center", font=(FONT, 16, "bold"))
+        e.pack(pady=6)
+        e.focus_set()
+        e.select_range(0, "end")
+        err = ttk.Label(f, foreground="#b91c1c")
+        err.pack()
+
+        def ok(_=None):
+            try:
+                v = float(var.get().replace(",", "."))
+                if v < 0 or v > 100000:
+                    raise ValueError
+            except ValueError:
+                err.configure(text="Type the amount, for example 10")
+                return
+            res["v"] = v
+            d.destroy()
+
+        row = ttk.Frame(f)
+        row.pack(pady=(10, 0))
+        ttk.Button(row, text="Money received - start", command=ok).pack(side="left", padx=4)
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="left", padx=4)
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", lambda _e: d.destroy())
+        self.root.wait_window(d)
+        return res.get("v")
 
     def do_clear(self, name, reason=""):
         if name in self.timers:

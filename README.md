@@ -5,6 +5,7 @@ Windows desktop app for a PlayStation gaming shop. It watches each TV on the net
 - Live ON/OFF status with a running "On for" clock
 - Session timers with a time-up alert
 - **Day timeline** (owner area): one row per TV, one bar per time it was ON, gaps in between. Each session (e.g. 9-10 am, then 1-2:30 pm) is listed under its TV and checked against the timers: green = paid time covers it, yellow = played longer than paid, red = no timer started
+- **Payment log**: when staff start or extend a timer, the app asks how much money was received (the price is prefilled). The owner sees money recorded per day, and the Day timeline marks sessions that were played but not fully paid for
 - Hours and estimated revenue per day
 - Full session log with CSV export
 - Last-online time and a price per hour for each TV
