@@ -17,6 +17,7 @@ Build:  pip install pyinstaller
 Data is stored in %APPDATA%\\TVUsageMonitor (config.json, usage.db, timers.json).
 """
 import csv
+import email.utils
 import glob
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import json
 import math
 import os
 import platform
+import queue
 import re
 import shutil
 import socket
@@ -34,7 +36,10 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -59,7 +64,8 @@ LOG_FILE = os.path.join(APP_DIR, "app.log")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULT_CFG = {"tvs": [], "check": "ping", "tcp_port": 8001, "interval": 10, "fails": 3,
                "rate": 10.0, "currency": "SAR",
-               "require_timer": False, "force_sleep": False, "grace": 60}
+               "require_timer": False, "force_sleep": False, "grace": 60,
+               "tg_token": "", "tg_chat": "", "tg_alerts": True, "tg_report_time": "23:30", "hc_url": ""}
 EVENT_LABELS = {
     "timer_set": "Timer started",
     "timer_extended": "Timer extended",
@@ -73,6 +79,11 @@ EVENT_LABELS = {
     "sleep_ignored": "TV still on after sleep commands",
     "pin_failed": "Wrong owner PIN entered",
     "payment": "Payment received",
+    "app_start": "App started",
+    "app_stop": "App closed",
+    "monitor_offline": "Monitor was offline",
+    "clock_off": "PC clock is wrong",
+    "clock_changed": "PC clock was changed",
 }
 
 
@@ -146,7 +157,8 @@ def set_autostart(on):
         return False
 
 
-TL_COLORS = {"ok": "#4ade80", "over": "#facc15", "none": "#f87171", "na": "#93c5fd", "short": "#d1d5db"}
+TL_COLORS = {"ok": "#4ade80", "over": "#facc15", "none": "#f87171", "na": "#93c5fd", "short": "#d1d5db",
+             "gap": "#9ca3af"}
 TL_ROW_BG = {"ok": "#ecfdf3", "over": "#fefce8", "none": "#fef2f2", "na": "#eff6ff", "short": "#f3f4f6"}
 
 
@@ -341,6 +353,83 @@ def adb_send(ip, port, keycode=None):
         return False, f"{type(e).__name__}: {e}"
 
 
+TG_BASE = "https://api.telegram.org"
+
+
+class TgError(Exception):
+    def __init__(self, msg, fatal=False):
+        super().__init__(msg)
+        self.fatal = fatal  # True = settings are wrong, retrying will not help
+
+
+def tg_api(token, method, params=None, timeout=10):
+    """Call the Telegram bot API. Errors never contain the token."""
+    url = f"{TG_BASE}/bot{token}/{method}"
+    try:
+        req = urllib.request.Request(url, data=urllib.parse.urlencode(params or {}).encode())
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        why = {401: "the bot token is wrong", 400: "the chat ID is wrong or you never wrote to the bot",
+               403: "the bot was blocked or never started", 404: "the bot token is wrong"}.get(e.code, f"error {e.code}")
+        raise TgError(f"Telegram refused: {why}", fatal=e.code in (400, 401, 403, 404)) from None
+    except Exception:
+        raise TgError("no connection to Telegram") from None
+
+
+class Notifier(threading.Thread):
+    """Sends Telegram messages in the background (retries when the internet is down) and
+    pings an optional health-check URL every minute so the owner is told if the shop PC stops."""
+
+    def __init__(self, app):
+        super().__init__(daemon=True)
+        self.app, self.q, self.error, self.last_ping, self.retry_at = app, queue.Queue(), "", 0.0, 0.0
+
+    def send(self, text):
+        self.q.put(text)
+
+    def run(self):
+        pending = []
+        while True:
+            try:
+                pending.append(self.q.get(timeout=5))
+                pending = pending[-50:]
+            except queue.Empty:
+                pass
+            try:
+                cfg, now = self.app.cfg, time.time()
+                url = (cfg.get("hc_url") or "").strip()
+                if url.startswith("http") and now - self.last_ping >= 60:
+                    self.last_ping = now
+                    try:
+                        urllib.request.urlopen(url, timeout=10).close()
+                    except Exception:
+                        pass
+                tok, chat = (cfg.get("tg_token") or "").strip(), str(cfg.get("tg_chat") or "").strip()
+                if not (tok and chat):
+                    pending.clear()
+                    self.error = ""
+                    continue
+                while pending and now >= self.retry_at:
+                    try:
+                        tg_api(tok, "sendMessage", {"chat_id": chat, "text": pending[0]})
+                        pending.pop(0)
+                        self.error = ""
+                    except TgError as e:
+                        self.error = str(e)
+                        if e.fatal:
+                            pending.pop(0)  # settings are wrong: drop it instead of retrying forever
+                        else:
+                            self.retry_at = now + 30
+                        break
+            except Exception:
+                log_error(f"notifier: {traceback.format_exc()}")
+
+
+def fmt_money(x, cur):
+    return f"{x:.2f} {cur}"
+
+
 class Store:
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
@@ -353,6 +442,16 @@ class Store:
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tv TEXT, amount REAL, expected REAL, minutes INTEGER)""")
         self.run("CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start)")
         self.run("CREATE INDEX IF NOT EXISTS idx_payments_ts ON payments(ts)")
+        self.run("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        self.run("""CREATE TABLE IF NOT EXISTS gaps(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, start TEXT, end TEXT, reason TEXT)""")
+
+    def get_meta(self, k):
+        r = self.run("SELECT v FROM meta WHERE k=?", (k,), fetch=True)
+        return r[0][0] if r else None
+
+    def set_meta(self, k, v):
+        self.run("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
 
     def run(self, sql, args=(), fetch=False):
         with self.lock:
@@ -424,6 +523,14 @@ class App:
         self.cfg = self.load_cfg()
         self.store = Store(DB_FILE)
         self.store.run("UPDATE sessions SET end=last_seen WHERE end IS NULL")  # close stale
+        self.notifier = Notifier(self)
+        self.notifier.start()
+        self.clock_bad = None     # seconds the PC clock is off by, when it is wrong
+        self.last_wall = time.time()
+        self.tl_gaps = []
+        self.attn_sig = None
+        self.check_previous_run()
+        self.log_event("-", "app_start", f"build {BUILD}")
         self.watchers = {}
         self.timers = self.load_timers()  # tv name -> datetime when its paid time ends
         self.alerted = set()      # timers that already showed their alert
@@ -580,6 +687,8 @@ class App:
         ttk.Button(bar, text="Export CSV", command=self.export_csv).pack(side="left")
         ttk.Button(bar, text="Lock", command=self.show_staff).pack(side="right")
 
+        self.attn_frame = ttk.Frame(self.owner_frame)
+        self.attn_frame.pack(fill="x", padx=12, pady=(2, 0))
         cards = ttk.Frame(self.owner_frame, padding=(5, 6))
         cards.pack(fill="x", padx=5)
         self.hours_var = self.card(cards, "Today's hours (all TVs)")
@@ -625,7 +734,7 @@ class App:
         ttk.Button(nav, text="\u25b6", width=3, command=lambda: self.tl_move(1)).pack(side="left", padx=4)
         ttk.Button(nav, text="Today", command=lambda: self.tl_move(0)).pack(side="left", padx=8)
         for color, text in (("ok", "Paid time covers it"), ("over", "Played longer than paid"),
-                            ("none", "No timer recorded")):
+                            ("none", "No timer recorded"), ("gap", "Monitor offline")):
             tk.Label(nav, bg=TL_COLORS[color], width=2, relief="solid", bd=1).pack(side="left", padx=(16, 4))
             ttk.Label(nav, text=text).pack(side="left")
         self.tl_canvas = tk.Canvas(tl, bg="white", height=160, highlightthickness=1,
@@ -726,6 +835,12 @@ class App:
     # ---- refresh loop (every second) ----
     def tick(self):
         self.root.after(1000, self.tick)  # schedule first so a dialog can't stop the loop
+        try:
+            self.watch_wall_clock()
+            if self.tick_n % 1800 == 3:
+                self.check_clock()
+        except Exception:
+            log_error(f"tick watch: {traceback.format_exc()}")
         if self.tick_n % 5 == 0:          # heavier refresh every 5 seconds
             ivs = self.intervals(days=400)
             self.per_day_cache = self.per_day(ivs)
@@ -737,6 +852,13 @@ class App:
             self.refresh_sessions(ivs)
             self.refresh_events()
             self.backup_if_needed()
+            try:
+                self.store.set_meta("heartbeat", now_s())
+                self.maybe_send_report()
+                if self.mode == "owner":
+                    self.refresh_attention()
+            except Exception:
+                log_error(f"tick report: {traceback.format_exc()}")
             self.refresh_timeline()
         self.tick_n += 1
         self.check_timers()
@@ -847,10 +969,12 @@ class App:
         for d in data:
             if d["tv"] not in names:
                 names.append(d["tv"])
+        self.tl_gaps = self.gaps_for(day_start)
         self.tl_sum.set(self.day_summary(self.tl_day, data))
         sig = (self.tl_day, self.tl_canvas.winfo_width(), tuple(names), self.tl_sel,
                tuple((d["tv"], d["start"], d["end"], d["status"], d["paid_total"], d["collected"], d["gap"])
-                     for d in data), self.tl_sum.get())
+                     for d in data), self.tl_sum.get(),
+               tuple((a, b) for a, b, _ in self.tl_gaps))
         if sig == self.tl_sig and not force:
             return
         self.tl_sig, self.tl_data, self.tl_names = sig, data, names
@@ -870,6 +994,9 @@ class App:
         txt = f"Day total:  TV time worth {est:.2f} {cur}   |   money recorded {got[0]:.2f} {cur} ({got[1]} payments)"
         if missing > 0:
             txt += f"   |   NOT PAID FOR: {missing:.2f} {cur}"
+        off = sum((b - a).total_seconds() for a, b, _ in self.gaps_for(datetime.combine(day, datetime.min.time())))
+        if off >= 60:
+            txt += f"   |   MONITOR OFFLINE: {hm(off)}"
         return txt
 
     def tl_draw(self):
@@ -891,6 +1018,14 @@ class App:
             c.create_line(gx, top - 6, gx, top + row_h * rows, fill="#eef0f3")
             if (h - lo) % step == 0:
                 c.create_text(gx, top - 16, text=f"{h % 24:02d}:00", fill="#6b7280", font=(FONT, 9))
+        for ga, gb, why in self.tl_gaps:  # times the monitor was not running
+            gx1, gx2 = x(max(lo, min(hi, hours(ga)))), x(max(lo, min(hi, hours(gb))))
+            if gx2 - gx1 >= 1:
+                c.create_rectangle(gx1, top - 6, gx2, top + row_h * rows, fill="#9ca3af", stipple="gray50",
+                                   outline="")
+                if gx2 - gx1 > 60:
+                    c.create_text((gx1 + gx2) / 2, top + row_h * rows - 8, text="monitor offline",
+                                  fill="#374151", font=(FONT, 8, "bold"))
         counts = {}
         for d in data:
             counts[d["tv"]] = counts.get(d["tv"], 0) + 1
@@ -1025,6 +1160,202 @@ class App:
         self.fill_tree(self.events, [(ts, tv, EVENT_LABELS.get(kind, kind), detail)
                                      for ts, tv, kind, detail in rows])
 
+    # ---- monitoring the monitor: offline gaps, clock, phone alerts ----
+    def notify(self, text, alert=False):
+        c = self.cfg
+        if not (c.get("tg_token") and c.get("tg_chat")):
+            return
+        if alert and not c.get("tg_alerts", True):
+            return
+        self.notifier.send(f"[{datetime.now():%a %H:%M}] {text}")
+
+    def notify_now(self, text):
+        """Send right away (used when the app is closing); never raises."""
+        c = self.cfg
+        if c.get("tg_token") and c.get("tg_chat") and c.get("tg_alerts", True):
+            try:
+                tg_api(c["tg_token"].strip(), "sendMessage",
+                       {"chat_id": str(c["tg_chat"]).strip(), "text": f"[{datetime.now():%a %H:%M}] {text}"},
+                       timeout=4)
+            except Exception:
+                pass
+
+    def add_gap(self, start, end, reason):
+        secs = (end - start).total_seconds()
+        self.store.run("INSERT INTO gaps(start,end,reason) VALUES(?,?,?)",
+                       (start.strftime(FMT), end.strftime(FMT), reason))
+        self.log_event("-", "monitor_offline",
+                       f"{start:%a %H:%M} to {end:%a %H:%M} ({hm(secs)}) - {reason}")
+        self.notify(f"The monitor was OFFLINE for {hm(secs)} ({start:%H:%M} to {end:%H:%M}): {reason}. "
+                    "TV use in that time was not recorded.", alert=True)
+
+    def check_previous_run(self):
+        """If the last run ended long ago, record the time nothing was monitored."""
+        hb = self.store.get_meta("heartbeat")
+        if not hb:
+            return
+        try:
+            last = datetime.strptime(hb, FMT)
+        except ValueError:
+            return
+        now = datetime.now()
+        if (now - last).total_seconds() < 120:
+            return
+        stop = self.store.run("SELECT ts FROM events WHERE kind='app_stop' ORDER BY id DESC LIMIT 1", fetch=True)
+        closed = bool(stop) and datetime.strptime(stop[0][0], FMT) >= last - timedelta(seconds=15)
+        self.add_gap(last, now, "the app was closed" if closed else "the PC was switched off or the app crashed")
+
+    def watch_wall_clock(self):
+        wall = time.time()
+        if wall - self.last_wall > 90:
+            self.add_gap(datetime.fromtimestamp(self.last_wall), datetime.fromtimestamp(wall),
+                         "the PC was asleep or frozen")
+        elif wall < self.last_wall - 5:
+            back = self.last_wall - wall
+            self.log_event("-", "clock_changed", f"PC clock was moved back by {hm(back)}")
+            self.notify(f"The PC clock was moved BACK by {hm(back)}. Times may be wrong.", alert=True)
+        self.last_wall = wall
+
+    def check_clock(self):
+        """Compare the PC clock with internet time (HTTP Date header); skipped when offline."""
+        def fetch():
+            req = urllib.request.Request("https://www.google.com", method="HEAD")
+            with urllib.request.urlopen(req, timeout=6) as r:
+                dt = email.utils.parsedate_to_datetime(r.headers["Date"])
+            return True, (datetime.now(timezone.utc) - dt).total_seconds()
+
+        def done(res):
+            if not res[0]:
+                return
+            off = res[1]
+            if abs(off) > 60:
+                first = self.clock_bad is None
+                self.clock_bad = off
+                if first:
+                    txt = f"PC clock is {hm(abs(off))} {'ahead' if off > 0 else 'behind'} real time"
+                    self.log_event("-", "clock_off", txt)
+                    self.notify(txt + ". All times in the app may be wrong.", alert=True)
+            else:
+                self.clock_bad = None
+
+        self.run_async(fetch, done)
+
+    def gaps_for(self, day_start):
+        day_end = day_start + timedelta(days=1)
+        rows = self.store.run("SELECT start,end,reason FROM gaps WHERE start < ? AND end > ? ORDER BY start",
+                              (day_end.strftime(FMT), day_start.strftime(FMT)), fetch=True)
+        return [(max(datetime.strptime(a, FMT), day_start), min(datetime.strptime(b, FMT), day_end), r)
+                for a, b, r in rows]
+
+    def build_report(self, day):
+        cur = self.cfg["currency"]
+        ds = datetime.combine(day, datetime.min.time())
+        de = ds + timedelta(days=1)
+        fs = lambda d: d.strftime(FMT)
+        data = self.build_timeline(ds)
+        secs = {}
+        for d in data:
+            secs[d["tv"]] = secs.get(d["tv"], 0) + (d["e"] - d["s"]).total_seconds()
+        names = [t["name"] for t in self.cfg["tvs"]]
+        lines = [f"Daily report - {day:%A %d %B %Y}", ""]
+        est = 0.0
+        for n in names + [n for n in secs if n not in names]:
+            v = secs.get(n, 0)
+            a = self.amount(v, n)
+            est += a
+            lines.append(f"{n}: {hm(v)} - {fmt_money(a, cur)}" if v else f"{n}: not used")
+        lines += ["", f"Total: {hm(sum(secs.values()))}, worth {fmt_money(est, cur)}"]
+        got = self.store.run("SELECT COALESCE(SUM(amount),0), COUNT(*) FROM payments WHERE ts>=? AND ts<?",
+                             (fs(ds), fs(de)), fetch=True)[0]
+        lines.append(f"Money recorded: {fmt_money(got[0], cur)} ({got[1]} payments)")
+        missing = sum(d["gap"] or 0 for d in data)
+        if missing > 0:
+            lines.append(f"NOT PAID FOR: {fmt_money(missing, cur)} (see Day timeline)")
+        none_n = sum(1 for d in data if d["status"] == "none")
+        over_n = sum(1 for d in data if d["status"] == "over")
+        if none_n:
+            lines.append(f"Sessions with no timer: {none_n}")
+        if over_n:
+            lines.append(f"Sessions played longer than paid: {over_n}")
+        early = self.store.run("SELECT COUNT(*) FROM events WHERE kind='timer_cleared' AND ts>=? AND ts<?",
+                               (fs(ds), fs(de)), fetch=True)[0][0]
+        if early:
+            lines.append(f"Timers stopped early by staff: {early}")
+        off = sum((b - a).total_seconds() for a, b, _ in self.gaps_for(ds))
+        if off >= 60:
+            lines.append(f"Monitor offline: {hm(off)}")
+        if self.clock_bad is not None:
+            lines.append("WARNING: the PC clock is wrong")
+        on = [n for n, w in self.watchers.items() if w.on]
+        if on:
+            lines.append("On now: " + ", ".join(on))
+        return "\n".join(lines)
+
+    def maybe_send_report(self):
+        c = self.cfg
+        if not (c.get("tg_token") and c.get("tg_chat")):
+            return
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(c.get("tg_report_time", "")))
+        now = datetime.now()
+        if not m or (now.hour, now.minute) < (int(m.group(1)), int(m.group(2))):
+            return
+        key = now.strftime("%Y-%m-%d")
+        if self.store.get_meta("tg_report_day") == key:
+            return
+        self.store.set_meta("tg_report_day", key)
+        self.notify(self.build_report(now.date()))
+
+    def attention_items(self):
+        """Things the owner should look at, most urgent first: (level, text)."""
+        cur = self.cfg["currency"]
+        now = datetime.now()
+        ds = datetime.combine(now.date(), datetime.min.time())
+        de = ds + timedelta(days=1)
+        fs = lambda d: d.strftime(FMT)
+        items = []
+        for name, v in self.violation.items():
+            if v.get("logged"):
+                items.append(("bad", f"{name} is ON with no running timer ({hm((now - v['since']).total_seconds())})"))
+        if self.clock_bad is not None:
+            items.append(("bad", f"The PC clock is {hm(abs(self.clock_bad))} off - all times may be wrong"))
+        data = self.build_timeline(ds)
+        missing = sum(d["gap"] or 0 for d in data)
+        if missing > 0:
+            items.append(("bad", f"Played time not paid for today: {fmt_money(missing, cur)} (see Day timeline)"))
+        none_n = sum(1 for d in data if d["status"] == "none")
+        if none_n:
+            items.append(("warn", f"TV was on with no timer in {none_n} session{'s' if none_n != 1 else ''} today"))
+        off = sum((b - a).total_seconds() for a, b, _ in self.gaps_for(ds))
+        if off >= 120:
+            items.append(("warn", f"The monitor was offline for {hm(off)} today - nothing was recorded then"))
+        ign = self.store.run("SELECT COUNT(*) FROM events WHERE kind='sleep_ignored' AND ts>=? AND ts<?",
+                             (fs(ds), fs(de)), fetch=True)[0][0]
+        if ign:
+            items.append(("warn", "A TV ignored the sleep command today - check Sleep setup"))
+        early = self.store.run("SELECT COUNT(*) FROM events WHERE kind='timer_cleared' AND ts>=? AND ts<?",
+                               (fs(ds), fs(de)), fetch=True)[0][0]
+        if early:
+            items.append(("info", f"Staff stopped {early} timer{'s' if early != 1 else ''} early today (see Events)"))
+        if not (self.cfg.get("tg_token") and self.cfg.get("tg_chat")):
+            items.append(("info", "Phone alerts are not set up - you get no reports while away (Settings)"))
+        elif self.notifier.error:
+            items.append(("warn", f"Phone alerts are failing: {self.notifier.error}"))
+        return items
+
+    def refresh_attention(self):
+        items = self.attention_items() or [("good", "All good - nothing needs your attention")]
+        if items == self.attn_sig:
+            return
+        self.attn_sig = items
+        for w in self.attn_frame.winfo_children():
+            w.destroy()
+        colors = {"bad": ("#fee2e2", "#991b1b"), "warn": ("#fef3c7", "#92400e"),
+                  "info": ("#e0f2fe", "#075985"), "good": ("#dcfce7", "#166534")}
+        for level, text in items:
+            bg, fg = colors[level]
+            tk.Label(self.attn_frame, text=("\u26a0  " if level in ("bad", "warn") else "") + text, bg=bg, fg=fg,
+                     anchor="w", font=(FONT, 10, "bold"), padx=10, pady=3).pack(fill="x", pady=1)
+
     def backup_if_needed(self):
         """Once a day: copy the database (and settings) to a backups folder, keep 14 days."""
         day = datetime.now().strftime("%Y%m%d")
@@ -1102,6 +1433,8 @@ class App:
                 v["logged"] = True
                 self.log_event(name, "overtime" if end else "no_timer",
                                f"{hm(waited)} without a running timer")
+                self.notify(f"{name}: the paid time ended but the TV is still ON ({hm(waited)})" if end else
+                            f"{name}: the TV is ON and nobody started a timer ({hm(waited)})", alert=True)
             if (self.cfg["force_sleep"] and tv.get("sleep_key") is not None
                     and name not in self.sleeping):
                 if v["tries"] < 3:
@@ -1112,6 +1445,7 @@ class App:
                     v["gave_up"] = True
                     self.log_event(name, "sleep_ignored",
                                    "still reported ON after 3 sleep commands - check Sleep setup")
+                    self.notify(f"{name}: still ON after 3 sleep commands.", alert=True)
 
     def alert(self, name):
         try:
@@ -1239,6 +1573,9 @@ class App:
         cur = self.cfg["currency"]
         note = "" if abs(paid - price) < 0.005 else f" (price was {price:.2f})"
         self.log_event(name, "payment", f"{paid:.2f} {cur} for {mins} min{note}")
+        if paid < price - 0.005:
+            self.notify(f"{name}: staff recorded {paid:.2f} {cur} for {mins} min, the price is {price:.2f} {cur}.",
+                        alert=True)
 
     def ask_payment(self, name, mins):
         """Ask the staff how much money was received. Returns the amount, or None if cancelled."""
@@ -1290,6 +1627,9 @@ class App:
             self.save_timers()
             detail = f"{hm(left)} were left" if left > 0 else "after the time had ended"
             self.log_event(name, "timer_cleared", detail + (f" - {reason}" if reason else ""))
+            if left > 600:
+                self.notify(f"{name}: staff stopped the timer with {hm(left)} left"
+                            f"{' (' + reason + ')' if reason else ''}.", alert=True)
 
     def clear_timer(self):
         name = self.selected()
@@ -1653,7 +1993,87 @@ class App:
              "grace": tk.StringVar(value=str(self.cfg["grace"])),
              "require_timer": tk.BooleanVar(value=self.cfg["require_timer"]),
              "force_sleep": tk.BooleanVar(value=self.cfg["force_sleep"]),
-             "autostart": tk.BooleanVar(value=autostart_enabled())}
+             "autostart": tk.BooleanVar(value=autostart_enabled()),
+             "tg_token": tk.StringVar(value=self.cfg.get("tg_token", "")),
+             "tg_chat": tk.StringVar(value=str(self.cfg.get("tg_chat", ""))),
+             "tg_report_time": tk.StringVar(value=self.cfg.get("tg_report_time", "23:30")),
+             "tg_alerts": tk.BooleanVar(value=self.cfg.get("tg_alerts", True)),
+             "hc_url": tk.StringVar(value=self.cfg.get("hc_url", ""))}
+        g = ttk.LabelFrame(f, text=" Phone alerts (Telegram) ", padding=10)
+        g.grid(row=0, column=2, rowspan=12, sticky="n", padx=(26, 0))
+        ttk.Label(g, justify="left", foreground="#555555",
+                  text="1. In Telegram open @BotFather, send /newbot and\n    copy the token it gives you.\n"
+                       "2. Open your new bot and send it any message.\n3. Press  Find my chat ID.").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(g, text="Bot token").grid(row=1, column=0, sticky="w")
+        ttk.Entry(g, textvariable=v["tg_token"], width=44, show="*").grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Label(g, text="Chat ID").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(g, textvariable=v["tg_chat"], width=18).grid(row=4, column=0, sticky="w")
+        find_btn = ttk.Button(g, text="Find my chat ID")
+        find_btn.grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Label(g, text="Send the daily report at (HH:MM)").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(g, textvariable=v["tg_report_time"], width=8).grid(row=6, column=0, sticky="w")
+        ttk.Checkbutton(g, text="Send instant alerts (TV on with no timer, wrong PIN,\nunder-paid session, monitor offline...)",
+                        variable=v["tg_alerts"]).grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(g, text="Shop-PC watchdog link (optional, from healthchecks.io -\n"
+                          "it messages you if the PC or internet at the shop goes down)",
+                  foreground="#555555").grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Entry(g, textvariable=v["hc_url"], width=44).grid(row=9, column=0, columnspan=2, sticky="w")
+        tb = ttk.Frame(g)
+        tb.grid(row=10, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        test_btn = ttk.Button(tb, text="Send test message")
+        test_btn.pack(side="left", padx=(0, 6))
+        rep_btn = ttk.Button(tb, text="Send today's report now")
+        rep_btn.pack(side="left")
+
+        def creds():
+            return v["tg_token"].get().strip(), v["tg_chat"].get().strip()
+
+        def tg_job(fn):
+            def work():
+                try:
+                    return fn()
+                except TgError as e:
+                    return False, str(e)
+            return work
+
+        def find_chat():
+            tok, _ = creds()
+            if not tok:
+                messagebox.showinfo("Telegram", "Paste the bot token first.", parent=d)
+                return
+
+            def job():
+                r = tg_api(tok, "getUpdates")
+                ids = [u["message"]["chat"]["id"] for u in r.get("result", []) if "message" in u]
+                return (True, ids[-1]) if ids else (False, "Nothing found. Send any message to your bot, then press again.")
+
+            def done(res):
+                if res[0]:
+                    v["tg_chat"].set(str(res[1]))
+                else:
+                    messagebox.showinfo("Telegram", res[1], parent=d)
+
+            self.run_async(tg_job(job), done)
+
+        def send_text(text, ok_msg):
+            tok, chat = creds()
+            if not (tok and chat):
+                messagebox.showinfo("Telegram", "Fill in the bot token and the chat ID first.", parent=d)
+                return
+
+            def job():
+                tg_api(tok, "sendMessage", {"chat_id": chat, "text": text})
+                return True, ok_msg
+
+            self.run_async(tg_job(job), lambda res: messagebox.showinfo(
+                "Telegram", res[1] if res[0] else f"Failed: {res[1]}", parent=d))
+
+        find_btn.configure(command=find_chat)
+        test_btn.configure(command=lambda: send_text("Test message from TV Usage Monitor - phone alerts work.",
+                                                     "Sent. Check Telegram."))
+        rep_btn.configure(command=lambda: send_text(self.build_report(datetime.now().date()),
+                                                    "Sent. Check Telegram."))
         rows = (("Detection method", ttk.Combobox(f, textvariable=v["check"], values=("ping", "tcp"),
                                                   state="readonly", width=10)),
                 ("TCP port (tcp only)", ttk.Entry(f, textvariable=v["tcp_port"], width=12)),
@@ -1675,7 +2095,18 @@ class App:
         ttk.Entry(f, textvariable=v["grace"], width=12).grid(row=8, column=1, pady=5, sticky="w")
 
         def ok(_=None):
+            tok, chat = creds()
+            hc, rt = v["hc_url"].get().strip(), v["tg_report_time"].get().strip()
+            if (tok and not re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{20,}", tok)) or \
+                    (chat and not re.fullmatch(r"-?\d+", chat)) or \
+                    not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", rt) or (hc and not hc.startswith("http")):
+                messagebox.showerror("Settings", "Check the Telegram fields:\nthe token looks like 123456789:ABC...,\n"
+                                     "the chat ID is a number, the time is like 23:30,\nthe watchdog link starts with https.",
+                                     parent=d)
+                return
             try:
+                self.cfg.update(tg_token=tok, tg_chat=chat, tg_report_time=rt, hc_url=hc,
+                                tg_alerts=bool(v["tg_alerts"].get()))
                 self.cfg.update(check=v["check"].get(), tcp_port=int(v["tcp_port"].get()),
                                 interval=max(1, int(v["interval"].get())),
                                 fails=max(1, int(v["fails"].get())),
@@ -1803,6 +2234,8 @@ class App:
         self.pin_fails += 1
         self.log_event("-", "pin_failed", f"attempt {self.pin_fails}")
         if self.pin_fails % 3 == 0:
+            self.notify(f"Someone entered the wrong owner PIN {self.pin_fails} times.", alert=True)
+        if self.pin_fails % 3 == 0:
             wait = (30, 120, 600)[min(self.pin_fails // 3 - 1, 2)]
             self.pin_locked_until = time.time() + wait
             messagebox.showerror(title, f"Wrong PIN.\nLocked for {wait} seconds.", parent=self.root)
@@ -1827,6 +2260,11 @@ class App:
         self.owner_frame.pack(fill="both", expand=True)
         self.mode = "owner"
         self.last_activity = time.time()
+        self.attn_sig = None
+        try:
+            self.refresh_attention()
+        except Exception:
+            log_error(f"attention: {traceback.format_exc()}")
 
     def show_staff(self):
         for w in self.root.winfo_children():
@@ -1958,6 +2396,12 @@ class App:
             return
         for name in list(self.watchers):
             self.stop_watcher(name, keep_timer=True)
+        try:
+            self.store.set_meta("heartbeat", now_s())
+            self.log_event("-", "app_stop", "")
+            self.notify_now("The monitor app was CLOSED on the shop PC. Nothing is recorded until it is started again.")
+        except Exception:
+            log_error(f"closing: {traceback.format_exc()}")
         self.root.destroy()
 
 
